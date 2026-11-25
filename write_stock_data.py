@@ -710,6 +710,7 @@ _INDICATOR_COLS = lambda name: [
         'netCashProvidedByOperatingActivitiesUnit',
         'netCashProvidedByFinancingActivitiesUnit',
         'cashAtEndOfPeriodUnit','cashAtBeginningOfPeriodUnit',
+        'roe100',
     ]]
 ]
 
@@ -764,6 +765,7 @@ def write_exchange_indicator_data(exchange: str):
         'ocfToLiab':                f('netCashProvidedByOperatingActivities') / f('totalLiabilities'),
         'goodwillToEquity':         f('goodwill') / f('totalStockholdersEquity'),
         'accrual':                  (f('netIncome') - f('netCashProvidedByOperatingActivities')) / f('totalAssets'),
+        'roe100':                   f('netIncome') / eq * 100,   # 季度净利 / 期末净资产 × 100（ROE%，zero 新标签）
         **{
             f'{raw_col}Unit': f(raw_col) / eq
             for raw_col in [
@@ -808,21 +810,21 @@ def repair_exchange_data(exchange: str):
 
 def update_exchange_data(exchange: str):
     write_exchange_stock_symbol_data(exchange)
-    write_exchange_income_data(exchange, 7)
-    write_exchange_balance_data(exchange, 7)
-    write_exchange_cashflow_data(exchange, 7)
+    write_exchange_income_data(exchange, 3)
+    write_exchange_balance_data(exchange, 3)
+    write_exchange_cashflow_data(exchange, 3)
     write_exchange_indicator_data(exchange)
     write_exchange_daily_data(exchange, 127)
     get_exchange_data(exchange)
 
 
 def append_exchange_data(exchange: str):
-    write_exchange_income_data(exchange, 1)
-    write_exchange_balance_data(exchange, 1)
-    write_exchange_cashflow_data(exchange, 1)
-    write_exchange_indicator_data(exchange)
-    write_exchange_daily_data(exchange, 31)
-    get_exchange_data(exchange)
+    # write_exchange_income_data(exchange, 1)
+    # write_exchange_balance_data(exchange, 1)
+    # write_exchange_cashflow_data(exchange, 1)
+    # write_exchange_indicator_data(exchange)
+    write_exchange_daily_data(exchange, 7)
+    get_exchange_daily_data(exchange)
 
 
 

@@ -22,3 +22,8 @@ FEATURE_COLUMNS = [
 LOOKBACK_QUARTERS = 3
 PRICE_WINDOW_DAYS = 127 * 3
 CLIP_VALUE = 127.0
+
+# zero 新标签：未来 7 个季度的 roe100（季度净利/期末净资产×100）中位数。
+# 输入特征不变（7 个比率 × 3 季度），只是输出从 negMdd（避雷）改成盈利预测。
+FUTURE_QUARTERS = 7
+ROE100_COL = 'roe100'

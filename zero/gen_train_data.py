@@ -9,7 +9,7 @@ from multiprocessing import cpu_count
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from zero_features import (
-    FEATURE_COLUMNS, LOOKBACK_QUARTERS, PRICE_WINDOW_DAYS, CLIP_VALUE,
+    FEATURE_COLUMNS, LOOKBACK_QUARTERS, FUTURE_QUARTERS, ROE100_COL, CLIP_VALUE,
 )
 
 # Windows 控制台默认 GBK，而本文件末尾会 print 一个 emoji（"🎉"）—— GBK 编不出来，
@@ -26,16 +26,13 @@ except Exception:
 pd.set_option('future.no_silent_downcasting', True)
 
 
-# daily 改成每个 worker 自己读一份，任务参数里只剩 group_tuple。
-# 2026-09-29 改：原来每个任务都塞一整份 daily_data —— Windows 是 spawn，每个任务都要把整张
-# daily 表序列化一遍；three 就是这么在 TSX 上撞内存、让一个 worker 猝死、把整条流水线拖死 4 小时
-# 的（那段说明见 three/gen_train_data.py）。zero 的 daily 更小，但同一个坑不踩第二遍。
+# 2026-11-24 改：zero 标签从 negMdd 换成「未来 7 季 roe100 中位数」，不再依赖日线价格，
+# 故 worker 无需读 daily。任务参数里只剩 group_tuple（每股一组的 indicator 行）。
 _W = {}
 
 
-def _init_worker(daily_path, train_folder, exchange):
-    """每个 worker 进程启动时读一次 daily（spawn 下父进程的内存不会被子进程继承）。"""
-    _W['daily'] = pd.read_csv(daily_path, encoding='utf-8')
+def _init_worker(train_folder, exchange):
+    """每个 worker 进程启动时初始化一次（spawn 下父进程的内存不会被子进程继承）。"""
     _W['train_folder'] = train_folder
     _W['exchange'] = exchange.upper()
 
@@ -47,11 +44,10 @@ def process_group(group_tuple):
     """
     symbol = group_tuple[0]
     group = group_tuple[1]
-    daily_data = _W['daily']
     train_folder = _W['train_folder']
 
     # 1. 数据清洗和准备
-    missing_columns = [col for col in FEATURE_COLUMNS if col not in group.columns]
+    missing_columns = [col for col in FEATURE_COLUMNS + [ROE100_COL] if col not in group.columns]
     if missing_columns:
         print(f"Skip {symbol}, missing feature columns: {missing_columns}")
         return 0
@@ -59,50 +55,30 @@ def process_group(group_tuple):
     group = group.sort_values('endDate').fillna(0).reset_index(drop=True)
     group_data_length = len(group)
 
-    if group_data_length < LOOKBACK_QUARTERS:
-        return 0  # 返回成功处理的文件数，这里是 0
-
-    # 优化：提前筛选 daily_data
-    group_daily = daily_data[daily_data['symbol'] == symbol].sort_values('date').reset_index(drop=True)
-    if group_daily.empty:
+    # 需要 3 个季度回看 + 7 个季度未来，才有样本
+    if group_data_length < LOOKBACK_QUARTERS + FUTURE_QUARTERS:
         return 0
 
-    # 提前转换类型
     group['endDate'] = group['endDate'].astype('int32')
 
     files_created = 0
 
-    # 循环生成训练样本
-    for j in range(LOOKBACK_QUARTERS - 1, group_data_length):
-        endDate = group['endDate'].iloc[j]  # 当前样本的最新财务报告期
+    # 循环生成训练样本：j 是「当前样本的最新财务报告期」所在行
+    for j in range(LOOKBACK_QUARTERS - 1, group_data_length - FUTURE_QUARTERS):
+        endDate = group['endDate'].iloc[j]
 
-        # 预测期 daily 数据（未来 127*3 天）
-        fore_daily = group_daily[group_daily['date'] > int(endDate)]
-        fore_daily = fore_daily.iloc[:PRICE_WINDOW_DAYS]
-        if len(fore_daily) != PRICE_WINDOW_DAYS:
-            continue
-        # 检查预测期价格是否有非正数（0或负数）
-        if (fore_daily['close'] <= 0).any():
-            continue
-
-        # 历史期 daily 数据（endDate 之前取最近 127*3 天，作为「上市历史足够长」的过滤）
-        past_daily = group_daily[group_daily['date'] <= int(endDate)]
-        past_daily = past_daily.iloc[-PRICE_WINDOW_DAYS:]
-        if len(past_daily) != PRICE_WINDOW_DAYS:
-            continue
-        if (past_daily['close'] <= 0).any():
-            continue
-
-        # 标签：未来最大回撤取负（negMdd，越大越安全，值域 (-1, 0]）
-        fore_closes = fore_daily['close'].values.astype(float)
-        running_max = np.maximum.accumulate(fore_closes)
-        zero = -float(((running_max - fore_closes) / running_max).max())
+        # 标签：未来 7 个季度 roe100 的中位数（先按 CLIP_VALUE 截断，防 ROE 极端值）
+        future_roe = (group[ROE100_COL]
+                      .iloc[j + 1: j + 1 + FUTURE_QUARTERS]
+                      .astype(float)
+                      .clip(-CLIP_VALUE, CLIP_VALUE))
+        label = float(np.median(future_roe.values))
 
         # 截取 3 个季度的财务数据 (j-2, j-1, j)
         data = group.loc[j - LOOKBACK_QUARTERS + 1:j, FEATURE_COLUMNS].copy().reset_index(drop=True)
         if len(data) != LOOKBACK_QUARTERS:
             continue
-        data = data.assign(zero=zero)
+        data = data.assign(roe100=label)
         data = data.fillna(0)
         data.replace([np.inf, -np.inf], 0, inplace=True)
         data[(data > CLIP_VALUE)] = CLIP_VALUE
@@ -127,8 +103,7 @@ def gen_exchange_zero_train_data(exchange):
     upper_exchange = exchange[0].upper() + exchange[1:]
     current_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 1. 加载数据
-    daily_path = os.path.join(current_dir, f'../data/{upper_exchange}/daily_{exchange}.csv')
+    # 1. 加载数据（标签改为 roe100，不再需要 daily）
     indicator_path = os.path.join(current_dir, f'../data/{upper_exchange}/indicator_{exchange}.csv')
 
     print(f"Loading {exchange} data...")
@@ -146,29 +121,20 @@ def gen_exchange_zero_train_data(exchange):
     train_folder = os.path.join(current_dir, 'train')
     # 使用所有可用 CPU 核心，或根据需要设置一个固定值
     num_processes = cpu_count()
-    # 大所降并发：每个 worker 在 _init_worker 里把整个 daily CSV 读进内存（DataFrame 常驻约
-    # 2× 文件体积、read_csv 峰值约 4×）。32 核 × NASDAQ(935MB→峰值~4GB) ≈ 128GB，会把 64GB
-    # 机器打爆 → worker 在 read_csv 时 OOM 猝死 → BrokenProcessPool → 该所 0 文件。
-    # 把「worker 数 × 峰值」压在 24GB 内；小所照旧用满全部核。
-    daily_mb = os.path.getsize(daily_path) / 1048576
-    per_worker_peak_mb = daily_mb * 4
-    if per_worker_peak_mb > 0:
-        num_processes = max(2, min(num_processes, int(24000 / per_worker_peak_mb)))
     print(f"Starting {num_processes} processes for {len(groups)} groups.")
 
-    # 任务参数只传 group_tuple —— daily 交给 _init_worker，每个 worker 读一份
+    # 任务参数只传 group_tuple（每股一组的 indicator 行）
     task_args = list(groups)
 
     # 4. 运行多进程池
     total_files_created = 0
     try:
-        # 用 ProcessPoolExecutor 而不是 Pool：worker 意外死掉（内存不够等）时它会抛
-        # BrokenProcessPool，被下面的 except 接住、记成"这个交易所失败"继续跑下一个所，
-        # 而不是像 Pool 那样永远静默等下去。
+        # 用 ProcessPoolExecutor 而不是 Pool：worker 意外死掉时它会抛 BrokenProcessPool，
+        # 被下面的 except 接住、记成"这个交易所失败"继续跑下一个所，而不是永远静默等下去。
         # 进度条改成 as_completed —— Pool.starmap 返回的是 list，原来那根条是结果全到手
         # 之后才瞬间刷完的（显示 100% / 00:00 那根全是假象）。
         with ProcessPoolExecutor(max_workers=num_processes, initializer=_init_worker,
-                                 initargs=(daily_path, train_folder, exchange)) as ex:
+                                 initargs=(train_folder, exchange)) as ex:
             futs = [ex.submit(process_group, t) for t in task_args]
             for fut in tqdm(as_completed(futs), total=len(futs), desc=f"Processing {exchange} groups"):
                 total_files_created += fut.result()
