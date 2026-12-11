@@ -5,6 +5,35 @@
 
 ---
 
+## [v0.2.0] — 2026-12-11
+
+**七个头对齐 + 估值筛选阈值定案 + 审计放宽**。
+
+### 变更
+
+* **seven / two 三头统一 FCF / 毛利 / 净资产，分母对齐总资产**：
+  seven 的「分红」头换成「毛利」，two 的「营收 / 总资产」换成「FCF / 净资产」；
+  两模型头顺序一致、分母都用 `totalAssets`（原 seven 是净资产分母）。
+* **筛选阈值定案**：three 进池 `fcf_roe > 1/φ`（黄金分割数倒数 ≈0.618，`fcf_roe = dcf × 总资产/净资产`）、
+  zero 进池 `growth_death > 1/e`、two 进池 `zero > π`。
+* **shortlist 简化**：`prepare_buffett_shortlist` 去掉 `up_down > 0` 过滤，直接按 `up_down` 取 top 127。
+
+### 修复
+
+* **seven gen 的 32-worker OOM**：`cpu_count()`（=32）个 worker 同时 spawn 打爆系统资源；
+  上限降到 12，并加 `--exchanges` / `--no-clean` 补跑参数（与 two 的 gen 对齐）。
+
+### 关键发现（负面结果）
+
+* **审计不是最终池的瓶颈**：审计放宽救回 US ~201 只 qualified（3225→3426），但到 two 只多 4 只
+  —— 后三道阈值（`fcf_roe`/`growth_death`/`zero`）才是决定最终池大小的瓶颈。
+* **two 的 FCF 头（meddiff 变化口径）IC 仅 0.08**：FCF 的「变化」（会不会改善）不可预测，
+  其「水平」（ΣFCF/净资产）才可预测（seven 的 fcf 头 IC 0.63）——同一变量，level vs change 差近 8 倍。
+* **来源容差放宽基本无效**：633 只 `source_mismatch` 里只有 5 只是「小差异」，其余是本地缺数或大差异；
+  想扩池得重新同步本地财报数据，而不是调容差。
+
+---
+
 ## [v0.1.0] — 2026-09-28
 
 **首次公开**。把陆续写成的代码与实验记录整理成一个可读、可复现、可安全分享的版本。
