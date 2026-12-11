@@ -9,3 +9,4 @@ timestamp,model,val_metric,val,ic_metric,ic,icir_metric,icir,log
 2026-10-29 01:28:02,three,val_loss,0.94458,ic_gd_combined,0.5115,icir_gd_combined,4.085,retrain_logs\three_20261028_211938.log
 2026-10-29 01:28:02,seven,val_loss,0.96478,ic_fcf_combined,0.6301,icir_fcf_combined,7.489,retrain_logs\seven_20261028_222130.log
 2026-10-29 01:28:02,zero,val_loss,0.0323,ic_daily,0.4423,icir_daily,2.483,retrain_logs\zero_20261028_230011.log
+2026-11-25 17:14:36,zero,val_loss,124.31728,ic_daily,0.3368,icir_daily,1.5438,retrain_logs\zero_20261125_141332.log

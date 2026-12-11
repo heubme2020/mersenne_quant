@@ -4,7 +4,7 @@
 
 输入布局（与 gen_train_data.py 保持一致）：
     h5 形状 (31, 136) = 127 个特征 + 9 个 label
-    label 顺序（branch-major）: fcf/dividend/netasset × three/seven/thirty_one
+    label 顺序（branch-major）: fcf/grossProfit/netasset × three/seven/thirty_one
     特征顺序: [0:42]  来自 indicator_{exchange}.csv（未做 z-score，原始比值）
               [42:127] 来自 features_importance.csv（已按 endDate 做 z-score）
 
@@ -13,7 +13,7 @@
     跟后 85 个 z-score 过的特征直接比不公平。所以同时算 imp_zero 和 imp_mean，
     跨组比较看 imp_mean。
 
-三个分支（fcf/dividend/netasset）分别归因（取 HORIZON_IDX=1 即 7 季度），再平均。
+三个分支（fcf/grossProfit/netasset）分别归因（取 HORIZON_IDX=1 即 7 季度），再平均。
 """
 
 import argparse

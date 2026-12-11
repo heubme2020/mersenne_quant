@@ -159,15 +159,17 @@ from tqdm import tqdm
 import torch
 from seven_model import SEVEN  # noqa: F401  确保 torch.load 整模型时类可反序列化
 from normalize import normalize_by_mean_std
+from seven_inputs import per_share_to_asinh, assets_gate_ok
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根（本脚本在 <root>/<model>/）
+sys.path.insert(0, ROOT)
+from stock_selection import latest_financial_scores
+from us_valuation import QUOTE_CURRENCIES, load_valuation
 VERBOSE = '--verbose' in sys.argv    # 默认只打摘要行；加 --verbose 才打整张表（旧行为）
 
 pd.set_option('future.no_silent_downcasting', True)
 
-# 市场 -> 交易所列表 / 产物文件后缀：美股 + A 股两套独立管线，不混横截面
-MARKET_EXCHANGES = {'CN': ['SHZ', 'SHH'], 'US': ['AMEX', 'NASDAQ', 'NYSE']}
-MARKET_SUFFIX = {'CN': '', 'US': '_us'}
+from market_config import MARKET_EXCHANGES, MARKET_SUFFIX
 
 
 def select_device():
@@ -185,13 +187,16 @@ def select_device():
     return torch.device('cpu')
 
 
-def get_exchange_dcf(exchange):
+def get_exchange_dcf(exchange, model_path=None, *, write=True, us_valuation=None):
     t0 = time.time()
     # 检查GPU是否可用
     device = select_device()
-    model_name = os.path.join(os.path.dirname(__file__), 'seven.pt')
+    model_name = model_path or os.path.join(os.path.dirname(__file__), 'seven.pt')
     model = torch.load(model_name, map_location=device, weights_only=False).to(device)
     model.eval()
+    # 每股值口径（2026-12-01）：新模型存盘时带 per_share_asinh=True -> 每股值先过 asinh；
+    # 旧 .pt 没有这个属性 -> 保持旧口径（直接 ±8191 截断）。见 seven_inputs.py
+    per_share_asinh = bool(getattr(model, 'per_share_asinh', False))
 
     exchange = exchange.lower()
     upper_exchange = exchange[0].upper() + exchange[1:]
@@ -203,6 +208,8 @@ def get_exchange_dcf(exchange):
     mean_data = pd.read_csv(data_name + '/mean_' + exchange + '.csv')
     std_data = pd.read_csv(data_name + '/std_' + exchange + '.csv')
     indicator_data = pd.read_csv(data_name + '/indicator_' + exchange + '.csv')
+    # roe100/divEquity100 是 zero 专用标签，seven 的输入不能带它（否则特征数 +1、跟已训练的 seven.pt 对不上）
+    indicator_data = indicator_data.drop(columns=['roe100', 'divEquity100'], errors='ignore')
     features_data = pd.read_csv(data_name + '/../../three/features_importance.csv')
 
     # 合并财务相关数据
@@ -228,10 +235,17 @@ def get_exchange_dcf(exchange):
     features_data = features_data.dropna(subset=['symbol', 'endDate']).reset_index(drop=True)
     features_data.drop_duplicates(subset=['symbol', 'endDate'], keep='first', inplace=True)
     features_data = features_data.reset_index(drop=True)
+    periods = None
+    if us_valuation is not None:
+        periods = us_valuation.set_index('symbol')['endDate']
+        permitted_period = features_data['symbol'].map(periods)
+        features_data = features_data.loc[features_data['endDate'].le(permitted_period)]
+        features_data = features_data.sort_values(['symbol', 'endDate'])
     
     # predict结果
     predict_list = []
     n_skip_norm = 0
+    n_skip_gate = 0
     groups = list(features_data.groupby('symbol'))
     print(f"[seven] {exchange} 预测：{len(groups)} 只股票", flush=True)
     
@@ -241,6 +255,8 @@ def get_exchange_dcf(exchange):
         if len(group) < 31:
             continue
         symbol = groups[i][0]
+        if periods is not None and group['endDate'].iloc[-1] != periods[symbol]:
+            continue
         # A 股代码首位限定 0/3/6（剔 B 股等）；美股是字母代码，不做此过滤
         if exchange in ('shz', 'shh') and int(str(symbol)[0]) not in [0, 3, 6]:
             continue
@@ -251,6 +267,14 @@ def get_exchange_dcf(exchange):
         group.drop(columns='endDate', inplace=True)
         if len(group) != 31:
             continue
+        # 总资产闸门：最新季总资产（分母）非正不预测。与 gen_train_data.py 同一道闸，见 seven_inputs.py
+        if not assets_gate_ok(group['totalAssets'].iloc[-1]):
+            n_skip_gate += 1
+            continue
+        # 捕获原始总资产/净资产（归一化前），算杠杆倍数：roe = dcf × 杠杆 = ΣFCF/净资产
+        _ta = float(group['totalAssets'].iloc[-1])
+        _eq = float(group['totalStockholdersEquity'].iloc[-1])
+        leverage = _ta / _eq if (np.isfinite(_ta) and np.isfinite(_eq) and _eq > 0) else np.nan
             
         for col in group.select_dtypes(include=['object']).columns:
             group[col] = group[col].astype('float32')
@@ -261,6 +285,8 @@ def get_exchange_dcf(exchange):
         if normalize_by_mean_std(group, endDate, mean_data, std_data) is None:
             n_skip_norm += 1
             continue
+        if per_share_asinh:
+            per_share_to_asinh(group)
         data = group.fillna(0)
         data.replace([np.inf, -np.inf], 0, inplace=True)
         data[(data > 8191.0)] = 8191.0
@@ -283,36 +309,44 @@ def get_exchange_dcf(exchange):
         seven = fcf[1]
         thirty_one = fcf[2]
 
-        predict_result = {'symbol': symbol, 'endDate': int(endDate), 'three': three, 'seven': seven, 'thirty_one': thirty_one}
+        predict_result = {'symbol': symbol, 'endDate': int(endDate), 'three': three, 'seven': seven, 'thirty_one': thirty_one,
+                          'leverage': leverage}
         predict_list.append(predict_result)
-        
-    predict_data = pd.DataFrame(predict_list)
+
+    predict_data = pd.DataFrame(predict_list, columns=['symbol', 'endDate', 'three', 'seven', 'thirty_one', 'leverage'])
     predict_data['dcf'] = predict_data['three'] + predict_data['seven'] + predict_data['thirty_one']
+    predict_data['fcf_roe'] = predict_data['dcf'] * predict_data['leverage']  # ΣFCF/净资产
     predict_data = predict_data.sort_values('dcf', ascending=False)
     predict_data = predict_data.reset_index(drop=True)
     _out = data_name + "/dcf_predict.csv"
+    if n_skip_gate:
+        print(f"[seven] {exchange} 跳过 {n_skip_gate} 只（总资产 ≤ 0）", flush=True)
     if n_skip_norm:
         print(f"[seven] {exchange} 跳过 {n_skip_norm} 只（mean/std 未覆盖最新季度，无法归一化）", flush=True)
     print(f"[seven] {exchange} 完成：{len(predict_data)} 行 × {predict_data.shape[1]} 列 -> {os.path.relpath(_out, ROOT)}（{time.time()-t0:.1f}s）", flush=True)
     if VERBOSE: print(predict_data)
-    predict_data.to_csv(data_name + '/dcf_predict.csv', index=False)
+    if write:
+        predict_data.to_csv(data_name + '/dcf_predict.csv', index=False)
+    return predict_data
 
 
-def refresh_dcf(market='CN'):
+def refresh_dcf(market='CN', model_path=None, *, write=True, us_valuation=None):
     t0 = time.time()          # 总计时（下面的 per-exchange t0 是局部变量，互不影响）
     exchanges = MARKET_EXCHANGES[market]
-    for ex in exchanges:
-        get_exchange_dcf(ex)
-    data_name = os.path.join(os.path.dirname(__file__), '../data/')
-    frames = [pd.read_csv(data_name + f'{ex}/dcf_predict.csv', engine='pyarrow') for ex in exchanges]
+    if market in QUOTE_CURRENCIES and us_valuation is None:
+        us_valuation = load_valuation(market)
+    frames = [get_exchange_dcf(ex, model_path=model_path, write=write, us_valuation=us_valuation)
+              for ex in exchanges]
 
     predict_data = pd.concat(frames, axis=0)
-    predict_values = predict_data.sort_values(by='dcf', ascending=False).reset_index(drop=True)
+    predict_values = latest_financial_scores(predict_data, 'dcf').sort_values('dcf', ascending=False)
     three_predict_name = os.path.join(os.path.dirname(__file__), f'seven_predict{MARKET_SUFFIX[market]}.csv')
     print(f"[seven] 汇总：{len(predict_values)} 行 -> {os.path.relpath(three_predict_name, ROOT)}"
           f"（{time.time()-t0:.1f}s）", flush=True)
     if VERBOSE: print(predict_values)
-    predict_values.to_csv(three_predict_name, index=False)
+    if write:
+        predict_values.to_csv(three_predict_name, index=False)
+    return predict_values
 
 
 if __name__ == '__main__':

@@ -124,6 +124,7 @@ import numpy as np
 import pandas as pd
 import os
 import sys
+import math
 import random
 import datetime
 import shutil
@@ -174,7 +175,7 @@ def get_data_input(data):
 def estimate_label_std(h5_files, num_labels, max_samples=20000):
     """抽样估计每个标签格子的标准差（branch-major，[num_labels]）。
 
-    用于逆方差加权 loss：3x3 的 9 个标签量级差异巨大（netasset≈3~31、fcf 有大有小、dividend≈0~1），
+    用于逆方差加权 loss：3x3 的 9 个标签量级差异巨大（netasset≈3~31、fcf/grossProfit 有大有小），
     直接 MSE 会被大量级的格子主导。除以各自标准差后，各格子对梯度的贡献更均衡。
     """
     files = h5_files
@@ -210,7 +211,12 @@ def train_seven_model():
     # --- 设备设置 ---
     device = select_device()
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    model_name = os.path.join(current_dir, 'seven.pt')
+    model_name = os.environ.get('QUANT_TRAIN_OUTPUT', os.path.join(current_dir, 'seven.pt'))
+    warm_start_path = os.environ.get('QUANT_TRAIN_SEED', model_name)
+    training_seed = os.environ.get('QUANT_TRAIN_RANDOM_SEED')
+    if training_seed is not None:
+        torch.manual_seed(int(training_seed))
+        np.random.seed(int(training_seed))
     model = SEVEN([127, 31]).to(device)
     batch_size = 128
     train_folder = os.path.join(current_dir, 'train')
@@ -256,7 +262,8 @@ def train_seven_model():
 
     # 训练/验证：不固定随机——用全局 random（系统熵播种），每次运行划分不同
     rest_symbols = [s for s in symbols if s not in test_symbols]
-    random.shuffle(rest_symbols)
+    validation_seed = os.environ.get('VAL_SPLIT_SEED')
+    random.Random(int(validation_seed) if validation_seed is not None else None).shuffle(rest_symbols)
     train_length = int(len(rest_symbols) * 0.7)
     train_symbols = set(rest_symbols[:train_length])
     val_symbols = set(rest_symbols[train_length:])
@@ -283,18 +290,23 @@ def train_seven_model():
     train_dataset = Dataset(train_files)
     val_dataset = Dataset(val_files)
 
-    if os.path.exists(model_name):
+    if os.path.exists(warm_start_path):
         try:
-            loaded_model = torch.load(model_name, map_location=device, weights_only=False)
+            loaded_model = torch.load(warm_start_path, map_location=device, weights_only=False)
         except Exception as e:
             print('failed to load checkpoint, training from scratch:', e)
             loaded_model = None
         # 新版模型才有 netasset_head；旧版(3 个标量头)不兼容，直接重训
         if loaded_model is not None and hasattr(loaded_model, 'netasset_head'):
+            # 迁移：旧模型分支 1 叫 dividend_head（股息头），新版改成 grossprofit_head（毛利头）。
+            # 架构不变（仍是 3×3 头），只是标签从股息换成毛利，旧权重可直接作为 warm start。
+            if hasattr(loaded_model, 'dividend_head') and not hasattr(loaded_model, 'grossprofit_head'):
+                loaded_model.grossprofit_head = loaded_model.dividend_head
+                delattr(loaded_model, 'dividend_head')
             model = loaded_model.to(device)
-            print('loaded existing SEVEN model:', model_name)
+            print('loaded existing SEVEN model:', warm_start_path)
         else:
-            print('old/incompatible SEVEN checkpoint detected, training from scratch:', model_name)
+            print('old/incompatible SEVEN checkpoint detected, training from scratch:', warm_start_path)
 
     criterion_mse = nn.MSELoss()
     learning_rate = 0.001
@@ -318,6 +330,15 @@ def train_seven_model():
         pin_memory=(device.type == 'cuda')
     )
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+    # 学习率：前 2% 步线性 warmup，之后 cosine 衰减到 0（2026-12-01）。
+    # 原来全程恒定 1e-3，验证损失在 0.96~1.11 之间来回跳，"最好的一轮"带运气成分。
+    total_steps = num_epochs * len(train_dataloader)
+    warmup_steps = max(1, int(0.02 * total_steps))
+    scheduler = optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lambda s: min(1.0, (s + 1) / warmup_steps) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total_steps))))
+    # 每股值改为 asinh 口径（见 seven_inputs.py）：写在模型上，推理/评估据此决定输入口径
+    model.per_share_asinh = True
     best_val_loss = float('inf')
     for epoch in range(num_epochs):
         # 训练阶段
@@ -331,7 +352,10 @@ def train_seven_model():
             # 逆方差加权 MSE：每个格子除以各自标准差，平衡 3x3 的量级差异
             loss = criterion_mse(labels / label_std, predict / label_std)
             loss.backward()  # 计算梯度
+            # 梯度裁剪：厚尾标签（|标签| 可达 127）偶发的大梯度不再一步把权重甩飞
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            scheduler.step()
             mean_train_loss = (mean_train_loss*step_num + loss.item())/float(step_num + 1)
             step_num = step_num + 1
             try:
@@ -366,8 +390,9 @@ def train_seven_model():
     os.makedirs(backup_dir, exist_ok=True)
     backup_path = os.path.join(
         backup_dir, f"seven_{run_ts.strftime('%Y%m%d_%H%M%S')}.pt")
-    shutil.copy2(model_name, backup_path)
-    print('已备份最新模型到:', backup_path)
+    if 'QUANT_TRAIN_OUTPUT' not in os.environ:
+        shutil.copy2(model_name, backup_path)
+        print('已备份最新模型到:', backup_path)
 
     # 训练完成后，直接在留出的测试股票上评估
     print("\n训练完成，开始在留出的测试股票上评估...")

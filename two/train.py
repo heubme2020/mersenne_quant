@@ -227,7 +227,8 @@ def predict(model, loader, device):
 def main():
     ap = argparse.ArgumentParser(description='two 训练（读 h5，产出 two.pt）')
     ap.add_argument('--data', default=os.path.join(HERE, 'train'), help='h5 目录（默认 two/train）')
-    ap.add_argument('--out', default=os.path.join(HERE, 'two.pt'), help='产出（默认 two/two.pt）')
+    ap.add_argument('--out', default=os.environ.get('QUANT_TRAIN_OUTPUT', os.path.join(HERE, 'two.pt')),
+                    help='产出（默认 two/two.pt）')
     ap.add_argument('--test-symbols', default=os.path.join(HERE, 'test_symbols.txt'))
     ap.add_argument('--epochs', type=int, default=7)
     ap.add_argument('--log-every', type=int, default=1,
@@ -235,7 +236,7 @@ def main():
                          '调大可以少打日志，0 = 不打')
     ap.add_argument('--lr', type=float, default=1e-3)
     ap.add_argument('--batch', type=int, default=64)
-    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--seed', type=int, default=int(os.environ.get('QUANT_TRAIN_RANDOM_SEED', '0')))
     # 验证集划分种子：默认 12345（与 one 同，保证手工跑可复现），但**允许环境变量覆盖**
     # —— `refresh_models.py` 每次重训会注入随机的 VAL_SPLIT_SEED，让验证划分每轮不同
     # （否则报出来的"验证 mean IC"会长期盯着同一个划分、越比越乐观）。
@@ -375,10 +376,11 @@ def main():
     #    ~7~85 倍），而训练时的标签是 z 空间的 —— 带着 affine 训等于让模型从一个量级错的输出
     #    出发。这正是存盘那段注释说的"训练/验证的标签和损失都是 z 空间，带着 affine 会错"，
     #    只是以前这条只在【存盘后】做了、**加载时**漏了。
-    if a.warm_start and os.path.exists(a.out):
-        model = torch.load(a.out, map_location=device, weights_only=False).to(device)
+    warm_start_path = os.environ.get('QUANT_TRAIN_SEED', a.out)
+    if a.warm_start and os.path.exists(warm_start_path):
+        model = torch.load(warm_start_path, map_location=device, weights_only=False).to(device)
         set_output_scale(model, np.zeros(N_HEADS, 'float32'), np.ones(N_HEADS, 'float32'))
-        print('loaded existing TWO model:', a.out, flush=True)
+        print('loaded existing TWO model:', warm_start_path, flush=True)
     else:
         print(f'  warm start 未启用（--out {a.out} '
               f'{"不存在" if not os.path.exists(a.out) else "存在但 --no-warm-start"}）'

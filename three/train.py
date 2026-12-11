@@ -227,7 +227,12 @@ def train_three_model():
     # --- 设备设置 ---
     device = select_device()
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    model_name = os.path.join(current_dir, 'three.pt')
+    model_name = os.environ.get('QUANT_TRAIN_OUTPUT', os.path.join(current_dir, 'three.pt'))
+    warm_start_path = os.environ.get('QUANT_TRAIN_SEED', model_name)
+    training_seed = os.environ.get('QUANT_TRAIN_RANDOM_SEED')
+    if training_seed is not None:
+        torch.manual_seed(int(training_seed))
+        np.random.seed(int(training_seed))
     model = THREE([127, 31], [3, 1]).to(device)
     batch_size = 128
     train_folder = os.path.join(current_dir, 'train')
@@ -273,7 +278,8 @@ def train_three_model():
 
     # 训练/验证：不固定随机——用全局 random（系统熵播种），每次运行划分不同
     rest_symbols = [s for s in symbols if s not in test_symbols]
-    random.shuffle(rest_symbols)
+    validation_seed = os.environ.get('VAL_SPLIT_SEED')
+    random.Random(int(validation_seed) if validation_seed is not None else None).shuffle(rest_symbols)
     train_length = int(len(rest_symbols) * 0.7)
     train_symbols = set(rest_symbols[:train_length])
     val_symbols = set(rest_symbols[train_length:])
@@ -302,13 +308,13 @@ def train_three_model():
     train_dataset = Dataset(train_files)
     val_dataset = Dataset(val_files)
 
-    if os.path.exists(model_name):
-        loaded_model = torch.load(model_name, map_location=device, weights_only=False)
+    if os.path.exists(warm_start_path):
+        loaded_model = torch.load(warm_start_path, map_location=device, weights_only=False)
         if hasattr(loaded_model, 'input_proj'):
             model = loaded_model.to(device)
-            print('loaded existing THREE model:', model_name)
+            print('loaded existing THREE model:', warm_start_path)
         else:
-            print('old THREE checkpoint detected, training the optimized model from scratch:', model_name)
+            print('old THREE checkpoint detected, training the optimized model from scratch:', warm_start_path)
 
     # criterion_mse = nn.MSELoss()
     # criterion = nn.CrossEntropyLoss()
@@ -405,8 +411,9 @@ def train_three_model():
     os.makedirs(backup_dir, exist_ok=True)
     backup_path = os.path.join(
         backup_dir, f"three_{run_ts.strftime('%Y%m%d_%H%M%S')}.pt")
-    shutil.copy2(model_name, backup_path)
-    print('已备份最新模型到:', backup_path)
+    if 'QUANT_TRAIN_OUTPUT' not in os.environ:
+        shutil.copy2(model_name, backup_path)
+        print('已备份最新模型到:', backup_path)
 
     # 训练完成后，直接在留出的测试股票上评估
     print("\n训练完成，开始在留出的测试股票上评估...")

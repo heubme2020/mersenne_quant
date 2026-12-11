@@ -17,7 +17,7 @@
 
     key='data'   (1017, 31) float32 DataFrame，列名 = `two_features.build_x` 的 COLS
                  （与 one/train/*.h5 一样，`pd.read_hdf(path, key='data')` 直接可用）
-    key='label'  (1, 3) DataFrame：gpMedP3F / revMedP3F / taMedP3F
+    key='label'  (1, 3) DataFrame：gpMedP3F / fcfMedP3F / eqMedP3F
                  （三个头的 u9 标签，列名同 two_labels.HEAD_NAMES）
 
 `key='label'` 是 two **唯一**比另外四个模型多的东西，而且是必须的：one 的标签能从 1017 行里的

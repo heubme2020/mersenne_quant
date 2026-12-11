@@ -8,17 +8,15 @@
                        模块级裸导入直接 ImportError、缺 two、训练在同进程里跑）。
                        本次把它们三个重写成**复数**的 refresh_models.py（本文件）。
 
-合并后语义不变，入口只剩这一个：`--stage data` 跑数据、`--stage train` 只训练、默认 all 全跑。
-
 ## 三个步骤（用 `--stage` 单独跑，默认 all）
 
     data   ① MySQL -> data/{EX}/*.csv                       (get_stock_data.get_data)
            ② 重生 h5：one / three / seven / zero / two       (各自的 gen_train_data.py)
-    train  训练 5 个模型（warm start + 部署 + 指标追加到 retrain_results.csv）
-    all    先 data 再 train
+    train  基于现有样本训练、校验并发布模型版本
+    all    导出 CSV 后逐个生成样本并训练，最后统一发布
 
 ⚠️ two 的 h5 全量重生是**全链最贵的一步：≈5~6 小时**（24 个所实测 4.4 小时 / 1,697,296 个
-文件 / 234GB），比另外四个加起来还长 —— 所以它排在 H5_JOBS 最后，前面四个先训好、先能部署。
+文件 / 234GB），比另外四个加起来还长，所以排在 H5_JOBS 最后。
 
 ## 导出前的安全检查
 
@@ -42,23 +40,20 @@
     --skip-export                    跳过 MySQL->CSV（导出已单独跑过时用）
     --data-only zero                 只重生指定模型的 h5（配 --stage data --skip-export）
     --only one two                   只训指定模型
+    --activate VERSION               切换到指定已发布版本
 
 ## 跑之前的状态前提
 
 * **测试集已固定**：one/three/seven/zero 的 train.py 会**沿用已有的 `test_symbols.txt`**
   （各 889 只），不再按股票全集重抽 —— 所以新数据只会更新测试的**行**，不会换测试的**股票**。
   名单里若有个别股票在新数据中消失，会打警告并剔出。
-* **5 个模型都是续训**（warm start，"有 .pt 就接着训"）：one 需要先有 `one/one.pt`
-  （脚本会自动复制成 `one_ashare_pearson_new24.pt` 供 train.py 加载）；two 从自己的
-  `two/two.pt` 续；three/seven/zero 各自从 `three.pt`/`seven.pt`/`zero.pt` 续。
-  **每个模型的日志里都该出现加载标记**，本脚本会自检，没出现就告警（否则等于悄悄从零训）。
-* **训练/验证划分每次打乱**（注入随机 `VAL_SPLIT_SEED`；three/seven/zero 本来就是系统熵），
-  但**测试集不动**。
-* **回退点**：`_snapshot_20260926/`（5 个部署模型 + 7 个 CSV + 原 data/ 的 15GB CSV 副本），
-  还原命令见该目录的 README.md。模型本身也在 git 里有一份。
+* **续训起点**来自当前生效版本。子进程写入新目录，校验完整版本后切换 `active.json`。
+* 每次训练生成新的训练和验证随机种子，测试种子沿用原配置。运行参数和样本字段收录在版本清单。
+* 可通过 `--activate` 切回历史版本或 `legacy` 初始版本。
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -66,6 +61,10 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
+from pathlib import Path
+
+from quant_runtime import MODEL_NAMES, active_models, job_lock, release_paths, run_id, sha256, write_json
 
 # Windows 控制台默认 GBK：本文件会打印 `⚠️`（U+26A0，GBK 编不出来）—— 走到告警分支时
 # （warm start 没加载上、指标没解析出来、训练失败、CSV 缩小……）正好是最需要看到那句话的时候。
@@ -117,47 +116,35 @@ TEST_RE_SEVEN = r'(?m)^fcf/combined\s+([+-]?[0-9.]+)\s+([+-]?[0-9.]+)'
 MODELS = {
     'one': dict(
         cmd=[PY, 'one/train.py', 'pearson', 'global'],      # LOSS_MODE=pearson, DATA_MODE=global
-        env={'FACTOR_MODE': 'new24'},                        # 线上 one.pt 是 new24
-        # warm start 的种子：one/train.py 找的是 one_global_pearson_new24.pt（RUN_TAG 默认 ''），
-        # 但线上那份叫 one.pt、且该名字的文件并不存在 —— 不先复制，one 就会【从零训】。
-        pre=[('one/one.pt', 'one/one_global_pearson_new24.pt')],
-        # 线上推理读的是硬编码的 one/one.pt，而训练产物是 one_{DATA_MODE}_{LOSS}_{FACTOR}.pt
-        deploy=[('one/one_global_pearson_new24.pt', 'one/one.pt')],
+        env={'FACTOR_MODE': 'new24', 'TRAIN_DIR': 'train'},
         val_re=r'validate loss:\s*([0-9.]+)', val_better='lower', val_name='val_loss',
         test_re=TEST_RE_ONE, test_name='ic_combined', test2_name='icir_combined',
         warm_mark='loaded existing model:',
     ),
-    # two 的数据线（2026-09-27 换成自己的 h5）：`two/gen_train_data.py` 一步生成 `two/train/*.h5`，
-    # `two/train.py` 直接读它、直接写 two/two.pt —— 与另外四个模型的形状一致，所以 `deploy`
-    # 是空的（产物就是部署路径本身）。变体是 u9（meddiff 三头）；warm start 从 two/two.pt 续训
-    # （日志里打 'loaded existing TWO model:'）。
+    # two 使用 u9 的三个 meddiff 输出头。
     'two': dict(
         cmd=[PY, 'two/train.py', '--epochs', '7'],
         env={},                                              # 不给 --val-seed -> 验证划分每次随机
-        deploy=[],
         # 验证 IC 每个 epoch 打一行 -> 取最大值（train.py 存的也是验证最优那个）
-        val_re=r'验证 mean IC=([0-9.]+)', val_better='higher', val_name='val_ic',
+        val_re=r'验证 mean IC=([+-]?[0-9.]+)', val_better='higher', val_name='val_ic',
         test_re=r'\[TEST\]\s*逐日IC=([+-]?[0-9.]+)\s*逐日ICIR=([+-]?[0-9.]+)',
         test_name='ic_daily', test2_name='icir_daily',
         warm_mark='loaded existing TWO model:',
     ),
     'three': dict(
         cmd=[PY, 'three/train.py'], env={},
-        deploy=[],                                           # 产物就是 three/three.pt 本身
         val_re=r'validate loss:\s*([0-9.]+)', val_better='lower', val_name='val_loss',
         test_re=TEST_RE_THREE, test_name='ic_gd_combined', test2_name='icir_gd_combined',
         warm_mark='loaded existing THREE model:',
     ),
     'seven': dict(
         cmd=[PY, 'seven/train.py'], env={},
-        deploy=[],
         val_re=r'validate loss:\s*([0-9.]+)', val_better='lower', val_name='val_loss',
         test_re=TEST_RE_SEVEN, test_name='ic_fcf_combined', test2_name='icir_fcf_combined',
         warm_mark='loaded existing SEVEN model:',
     ),
     'zero': dict(
         cmd=[PY, 'zero/train.py'], env={},
-        deploy=[],
         # val 与 one/three/seven 同一口径（validate loss，而不是 best_val_loss —— 后者只在
         # "有改善才保存"的 epoch 打，从头到尾没改善就抓不到、报 None）。
         # test 从 MSE loss 改成 Spearman IC；2026-10-02 起再细分到「逐日截面 IC / ICIR」
@@ -319,7 +306,7 @@ def sh(cmd, log_name, dry=False):
     print(f'  退出码 {rc}{"（死锁强杀）" if killed else ""}  用时 {dt / 60:.1f} 分钟', flush=True)
     if rc != 0:
         print('  ⚠️ 失败，tail:')
-        txt = open(log, encoding='utf-8', errors='replace').read().splitlines()
+        txt = Path(log).read_text(encoding='utf-8', errors='replace').splitlines()
         print('\n'.join('    ' + l for l in txt[-15:]))
     return rc, dt, log
 
@@ -339,7 +326,7 @@ def failed_exchanges(log_path):
     three 只要 31 行、zero 只要 3 行，所以同样四个所它们照常出文件。见调用点的打印。
     """
     try:
-        txt = open(log_path, encoding='utf-8', errors='replace').read()
+        txt = Path(log_path).read_text(encoding='utf-8', errors='replace')
     except Exception:
         return []
     m = re.findall(r'Failed to process exchanges:\s*(\[[^\]]*\])', txt)
@@ -364,7 +351,7 @@ def csv_inventory():
             if f.endswith('.csv'):
                 p = os.path.join(d, f)
                 st = os.stat(p)
-                inv[f'{ex}/{f}'] = (st.st_size, int(st.st_mtime))
+                inv[f'{ex}/{f}'] = (st.st_size, st.st_mtime_ns)
     return inv
 
 
@@ -397,13 +384,19 @@ def compare_inventory(before, after):
 
 def stage_export(a):
     """只做 MySQL -> CSV 这一步，并检查有没有文件被"导出没了"。"""
+    lock = nullcontext() if a.dry_run else job_lock(Path(ROOT) / '.quant_locks' / 'market_data.lock')
+    with lock:
+        return export_csv(a.dry_run)
+
+
+def export_csv(dry_run):
     print(f'\n{"="*100}\n  阶段 1/3：MySQL -> CSV\n{"="*100}', flush=True)
     before = csv_inventory()
     print(f'  导出前：{len(before)} 个 CSV，合计 {sum(v[0] for v in before.values())/2**30:.2f} GB')
-    rc, _, _ = sh([PY, 'get_stock_data.py'], 'data_export', dry=a.dry_run)
+    rc, _, _ = sh([PY, 'get_stock_data.py'], 'data_export', dry=dry_run)
     if rc != 0:
         return False
-    if a.dry_run:
+    if dry_run:
         return True
     ok = compare_inventory(before, csv_inventory())
     if not ok:
@@ -465,8 +458,27 @@ def _fmt(x):
     return '—' if x is None else f'{x:.4f}'
 
 
-def run_one(name, cfg, dry=False):
-    """训练一个模型：warm start 种子 → 跑 train.py → 自检/解析指标 → 部署。返回结果行或 None。"""
+def training_schema(name, directory):
+    import pandas as pd
+
+    with os.scandir(directory) as entries:
+        sample = next((entry.path for entry in entries
+                       if entry.name.endswith('.h5') and entry.is_file()), None)
+    if sample is None:
+        raise ValueError(f'训练样本目录为空 {directory}')
+    features = pd.read_hdf(sample, key='data').columns.tolist()
+    if name == 'two':
+        labels = pd.read_hdf(sample, key='label').columns.tolist()
+    elif name == 'one':
+        labels = [f'close_{horizon}' for horizon in (1, 3, 7, 31, 127)]
+    else:
+        label_count = {'three': 6, 'seven': 9, 'zero': 1}[name]
+        features, labels = features[:-label_count], features[-label_count:]
+    return {'example_h5': os.path.basename(sample), 'features': features, 'labels': labels}
+
+
+def run_one(name, cfg, seed, output, dry=False):
+    """Train into a fresh path and validate the staged checkpoint."""
     env = dict(os.environ)
     env.update(cfg['env'])
     # 同 sh() 的理由：Windows 下子进程 stdout 默认 GBK，脚本里任何非 GBK 字符（emoji 等）
@@ -479,34 +491,19 @@ def run_one(name, cfg, dry=False):
     env['PYTHONUNBUFFERED'] = '1'
     # 训练/验证划分打乱：只影响 val，不影响测试集（各 train.py 的 TEST_SEED 保持默认）
     env['VAL_SPLIT_SEED'] = str(random.randrange(10 ** 9))
+    env['QUANT_TRAIN_SEED'] = str(seed)
+    env['QUANT_TRAIN_OUTPUT'] = str(output)
     log = os.path.join(LOG_DIR, f'{name}_{time.strftime("%Y%m%d_%H%M%S")}.log')
     print(f'\n{"="*100}\n  [{name}] {cfg["cmd"][1]}   (VAL_SPLIT_SEED={env["VAL_SPLIT_SEED"]}'
           f'{", " + str(cfg["env"]) if cfg["env"] else ""})\n{"="*100}', flush=True)
     if dry:
         print(f'  命令: {" ".join(cfg["cmd"])}')
-        for src, dst in cfg.get('pre', []):
-            print(f'  先复制: {src}  ->  {dst}（warm start 种子）')
-        for src, dst in cfg['deploy']:
-            print(f'  训完复制: {src}  ->  {dst}（部署路径）')
+        print(f'  起点: {seed}\n  暂存: {output}')
         print('  [dry-run] 不执行'); return None
-    # 训练前备份线上 .pt（覆盖不可逆，万一这次训坏了可以回滚）。
-    # 五个模型的生产权重都叫 {name}/{name}.pt（各推理脚本硬编码读它），统一备份到这里。
-    cur_pt = os.path.join(ROOT, name, f'{name}.pt')
-    if os.path.exists(cur_pt):
-        backup_dir = os.path.join(ROOT, name, 'backup')
-        os.makedirs(backup_dir, exist_ok=True)
-        bak = os.path.join(backup_dir, f'{name}_{time.strftime("%Y%m%d_%H%M%S")}.pt')
-        shutil.copy(cur_pt, bak)
-        print(f'  备份线上权重: {os.path.relpath(cur_pt, ROOT)}  ->  {os.path.relpath(bak, ROOT)}')
-    # warm start 种子：把「线上那份 .pt」复制成 train.py 实际会加载的文件名。
-    # one 必须走这一步 —— 否则脚本找不到文件、静默从零训（2026-09-26 踩过）。
-    for src, dst in cfg.get('pre', []):
-        s, d = os.path.join(ROOT, src), os.path.join(ROOT, dst)
-        if not os.path.exists(s):
-            print(f'  ⚠️ warm start 种子不存在 {src} -> 跳过，该模型会【从零训】', flush=True)
-            continue
-        shutil.copy(s, d)
-        print(f'  种子: {src}  ->  {dst}', flush=True)
+    if output.exists():
+        raise FileExistsError(f'暂存权重路径已存在 {output}')
+    training_seed = random.randrange(1, 10 ** 9)
+    env['QUANT_TRAIN_RANDOM_SEED'] = str(training_seed)
     t0 = time.time()
     # 训练段也挂停滞看门狗（和数据段同一个 _watch）：训练脚本每步打一行、日志持续增长；
     # 一旦卡住（DataLoader worker 猝死 / GPU 死锁等）日志不再长 -> 强杀报失败，而不是永久挂起。
@@ -514,7 +511,7 @@ def run_one(name, cfg, dry=False):
     with open(log, 'w', encoding='utf-8', errors='replace') as fp:
         p = subprocess.Popen(cfg['cmd'], cwd=ROOT, env=env, stdout=fp, stderr=subprocess.STDOUT)
         rc, killed = _watch(p, log)
-    txt = open(log, encoding='utf-8', errors='replace').read()
+    txt = Path(log).read_text(encoding='utf-8', errors='replace')
     print(f'  退出码 {rc}{"（死锁强杀）" if killed else ""}  用时 {(time.time()-t0)/60:.1f} 分钟  日志 {os.path.relpath(log, ROOT)}')
     if rc != 0:
         print('  ⚠️ 训练失败，tail:'); print('\n'.join(txt.splitlines()[-12:])); return None
@@ -531,31 +528,34 @@ def run_one(name, cfg, dry=False):
     tests = re.findall(cfg['test_re'], txt)
     test_ic = float(tests[-1][0]) if tests else None
     test_icir = float(tests[-1][1]) if tests else None
-    # 覆盖到部署路径
-    for src, dst in cfg['deploy']:
-        s = os.path.join(ROOT, src)
-        if not os.path.exists(s):
-            print(f'  ⚠️ 训练产物不存在，无法部署: {src}'); continue
-        shutil.copy(s, os.path.join(ROOT, dst))
-        print(f'  部署: {src}  ->  {dst}')
-    # 解析不出来就**大声说**：以前是静默写进 None，结果表里那一格空着、看不出是"没算出来"
-    # （one/three/seven 的测试正则错了半年就是这么藏住的）。
-    if val is None:
-        print(f'  ⚠️ 验证指标没解析出来（{cfg["val_re"]!r} 在日志里没命中）—— 结果行里会是 None')
-    if test_ic is None or test_icir is None:
-        print(f'  ⚠️ IC/ICIR 没解析出来（{cfg["test_re"]!r} 在日志里没命中）—— 结果行里会是 None')
+    if not all(value is not None and math.isfinite(value) for value in (val, test_ic, test_icir)):
+        print(f'  验证指标缺失或异常：{val}, {test_ic}, {test_icir}', flush=True)
+        return None
+    if not output.is_file():
+        print(f'  训练未生成权重 {output}', flush=True)
+        return None
+    rc, _, _ = sh([PY, 'check_model.py', name, str(output)], f'check_{name}')
+    if rc != 0:
+        return None
+    train_dir = Path(ROOT) / name / 'train'
+    schema = training_schema(name, train_dir)
     print(f'  验证 {cfg["val_name"]} = {val}    IC = {test_ic}    ICIR = {test_icir}')
-    # 训练 + 部署完成：删掉该模型的训练样本腾空间（2026-10-27 用户定：训完一个删一个，
+    # 训练和权重验证完成：删掉该模型的训练样本腾空间（2026-10-27 用户定：训完一个删一个，
     # 否则 5 个模型的全球 h5 同时占盘几百 GB；two 最贵 ≈280GB，训完立刻删最划算）。
-    # 只在「训练成功走到这里」时才删：前面 rc!=0 会提前 return None，失败的模型保留 train/ 便于排查。
-    train_dir = os.path.join(ROOT, name, 'train')
-    if os.path.isdir(train_dir):
-        shutil.rmtree(train_dir, ignore_errors=True)
-        print(f'  已删除训练样本: {os.path.relpath(train_dir, ROOT)}（腾空间）')
+    if train_dir.resolve().parent == train_dir.parent.resolve():
+        try:
+            shutil.rmtree(train_dir)
+            print(f'  已删除训练样本: {os.path.relpath(train_dir, ROOT)}（腾空间）')
+        except OSError as error:
+            print(f'  清理训练样本失败 {error}', flush=True)
     return dict(model=name, val_name=cfg['val_name'], val=val,
                 ic_name=cfg['test_name'], ic=test_ic,
                 icir_name=cfg['test2_name'], icir=test_icir,
-                log=os.path.relpath(log, ROOT))
+                log=os.path.relpath(log, ROOT), sha256=sha256(output),
+                validation_seed=int(env['VAL_SPLIT_SEED']), training_seed=training_seed,
+                test_seed=int(env.get('TEST_SEED', '42')),
+                warm_start=bool(_warm and _warm in txt),
+                command=cfg['cmd'][1:], config=cfg['env'], schema=schema)
 
 
 def _report(rows, failed, dry=False):
@@ -586,61 +586,104 @@ def _report(rows, failed, dry=False):
                   f'{_fmt(r["ic"]):>10}{_fmt(r["icir"]):>10}')
     if dry:
         return True
-    # 退出码/返回值：单个模型失败不影响其余（逐个跑、逐个部署），
-    # 但整体必须让对方看得见 —— 否则"全部失败"也会报"全套完成 · 成功"。
     if failed or not rows:
-        print(f'\n  ⚠️ 有模型没跑成：{failed or "（一个都没产出）"} —— 判为失败'
-              f'（日志见 retrain_logs/）。已训完的模型已经部署过了，没训的保持原样。')
+        print(f'\n  有模型失败：{failed or "没有训练产出"}。当前版本继续生效，详见 retrain_logs/')
         return False
-    print(f'\n{"="*100}\n  全套完成。测试指标见 {os.path.relpath(RESULTS, ROOT)}\n{"="*100}')
+    print(f'\n  训练产物已通过校验，指标见 {os.path.relpath(RESULTS, ROOT)}', flush=True)
     return True
 
 
-def stage_train(a):
-    """逐个训练 5 个模型（warm start），训完部署 + 把指标追加到 retrain_results.csv。"""
-    names = a.only or list(MODELS)
-    print(f'\n{"="*100}\n  训练 {len(names)} 个模型：{" ".join(names)}（warm start）\n{"="*100}',
-          flush=True)
-    rows, failed = [], []
-    for n in names:
-        r = run_one(n, MODELS[n], dry=a.dry_run)
-        if r:
-            rows.append(r)
-        else:
-            failed.append(n)
-    return _report(rows, failed, a.dry_run)
+def training_csv_inventory():
+    prefixes = ('income_', 'balance_', 'cashflow_', 'indicator_', 'mean_', 'std_', 'daily_')
+    return {path: info for path, info in csv_inventory().items()
+            if os.path.basename(path).startswith(prefixes)}
 
 
-def stage_all(a):
-    """逐模型流水线：gen → train → 删数据 → 下一个模型。
+def stage_training(a):
+    generate = a.stage == 'all' and not a.skip_h5
+    if a.stage == 'all' and not a.skip_export and not stage_export(a):
+        return False
 
-    与旧的"先 gen 全部 5 个模型、再逐个训练"不同，这里每训完一个模型就删掉它的 train/，
-    磁盘峰值从「5 个模型 h5 同时占盘」降到「单个模型的 h5」。
-    """
-    if not a.skip_export:
-        if not stage_export(a):
-            return False
+    root = Path(ROOT)
+    releases = root / 'model_releases'
+    base_release, seeds = active_models(root)
+    release_id = run_id()
+    staging = releases / f'.staging-{release_id}'
+    gen_jobs = dict(H5_JOBS)
+    names = list(dict.fromkeys(a.only or (list(gen_jobs) if generate else list(MODELS))))
+    print(f'  训练模型：{" ".join(names)}，基于版本 {base_release}', flush=True)
+    if not a.dry_run:
+        staging.mkdir(parents=True)
 
-    gen_map = dict(H5_JOBS)
-    names = a.only or [n for n, _ in H5_JOBS]
-    print(f'\n{"="*100}\n  逐模型流水线（gen → train → 删数据）：{" ".join(names)}\n{"="*100}',
-          flush=True)
     rows, failed = [], []
     for name in names:
-        if name not in gen_map or name not in MODELS:
-            print(f'  ⚠️ 未知模型 {name}，跳过。')
-            failed.append(name)
-            continue
-        # 生成该模型的 h5 → 训练（run_one 训练完自动删 train/）→ 下一个模型
-        if not gen_h5(name, gen_map[name], a.dry_run):
-            failed.append(name)
-            continue
-        r = run_one(name, MODELS[name], dry=a.dry_run)
+        source_data = {'kind': 'preexisting_h5'}
+        if generate:
+            before = training_csv_inventory() if not a.dry_run else None
+            if not gen_h5(name, gen_jobs[name], a.dry_run):
+                failed.append(name)
+                continue
+            if not a.dry_run and before != training_csv_inventory():
+                print(f'  {name} 样本生成期间源 CSV 发生变化，跳过本次训练', flush=True)
+                failed.append(name)
+                continue
+            source_data = {'kind': 'generated_h5', 'csv_inventory': before}
+        r = run_one(name, MODELS[name], seeds[name], staging / f'{name}.pt', dry=a.dry_run)
         if r:
+            r['data'] = source_data
             rows.append(r)
-        else:
+        elif not a.dry_run:
             failed.append(name)
-    return _report(rows, failed, a.dry_run)
+    if not _report(rows, failed, a.dry_run):
+        print(f'  暂存目录 {staging}', flush=True)
+        return False
+    if a.dry_run:
+        print(f'  校验通过后整组发布到 {releases / release_id}', flush=True)
+        return True
+
+    models = {row['model']: row for row in rows}
+    for name, seed in seeds.items():
+        if name in models:
+            continue
+        target = staging / f'{name}.pt'
+        shutil.copyfile(seed, target)
+        rc, _, _ = sh([PY, 'check_model.py', name, str(target)], f'check_{name}')
+        if rc != 0:
+            print(f'  {name} 权重校验失败，当前版本继续生效', flush=True)
+            return False
+        models[name] = {'sha256': sha256(target), 'inherited_from': base_release}
+
+    write_json(staging / 'manifest.json', {
+        'id': release_id, 'base_release': base_release, 'models': models,
+    })
+    staging.rename(releases / release_id)
+    write_json(releases / 'active.json', {'id': release_id})
+    print(f'  模型版本已发布 {release_id}', flush=True)
+    return True
+
+
+def activate_release(root, identifier):
+    releases = root / 'model_releases'
+    if identifier == 'legacy':
+        for name in MODEL_NAMES:
+            if not (root / name / f'{name}.pt').is_file():
+                raise FileNotFoundError(f'仓库初始版本缺少 {name} 权重')
+    else:
+        release_paths(releases, identifier)
+    releases.mkdir(exist_ok=True)
+    write_json(releases / 'active.json', {'id': identifier})
+    print(f'  当前模型版本 {identifier}', flush=True)
+
+
+def execute(a):
+    if a.activate:
+        activate_release(Path(ROOT), a.activate)
+        return True
+    if a.stage == 'export':
+        return stage_export(a)
+    if a.stage == 'data':
+        return stage_data(a)
+    return stage_training(a)
 
 
 def main():
@@ -664,27 +707,31 @@ def main():
                     help=f'子进程日志和 CPU 都停滞这么多分钟就判定死锁、强杀并报失败'
                          f'（默认 {STALL_MINUTES}）。设 0 关闭看门狗。')
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--activate', metavar='VERSION', help='切换到已发布的版本，或 legacy 初始版本')
     a = ap.parse_args()
     STALL_MINUTES = a.stall_minutes
 
-    os.makedirs(LOG_DIR, exist_ok=True)
-    # 本脚本自己的输出也落盘（见 _Tee 的说明）
-    _run_log = open(os.path.join(LOG_DIR, f'run_{time.strftime("%Y%m%d_%H%M%S")}.log'),
-                    'w', encoding='utf-8', errors='replace')
-    sys.stdout = _Tee(sys.__stdout__, _run_log)
+    if a.activate and a.dry_run:
+        ap.error('--activate 与 --dry-run 不能一起使用')
     t0 = time.time()
-    print(f'{"="*100}\n  一键重训（stage={a.stage}）  开始 {time.strftime("%Y-%m-%d %H:%M:%S")}\n{"="*100}')
-
-    ok = True
-    if a.stage == 'export':
-        ok = stage_export(a)
-    elif a.stage == 'data':
-        ok = stage_data(a)
-    elif a.stage == 'train':
-        print('  （--stage train：跳过数据重生，直接用现有数据训练）', flush=True)
-        ok = stage_train(a)
-    else:  # all：逐模型 gen -> train -> 删数据 -> 下一个
-        ok = stage_all(a)
+    print(f'{"="*100}\n  模型管理（stage={a.stage}）  开始 {time.strftime("%Y-%m-%d %H:%M:%S")}\n{"="*100}')
+    try:
+        if a.dry_run:
+            ok = execute(a)
+        else:
+            with job_lock(Path(ROOT) / '.quant_locks' / 'training.lock'):
+                os.makedirs(LOG_DIR, exist_ok=True)
+                with open(os.path.join(LOG_DIR, f'run_{run_id()}.log'),
+                          'w', encoding='utf-8', errors='replace') as run_log:
+                    original = sys.stdout
+                    sys.stdout = _Tee(original, run_log)
+                    try:
+                        ok = execute(a)
+                    finally:
+                        sys.stdout = original
+    except (OSError, ValueError, RuntimeError) as error:
+        print(error, file=sys.stderr)
+        ok = False
 
     print(f'\n  总用时 {(time.time()-t0)/60:.1f} 分钟   结果 {"成功" if ok else "失败"}')
     sys.exit(0 if ok else 1)

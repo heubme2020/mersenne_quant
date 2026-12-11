@@ -6,9 +6,17 @@ import pandas as pd
 import numpy as np
 from tqdm import tqdm
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from buffett_valuation import (
+    BUFFETT_GP_CHANGE, BUFFETT_SCORE, prepare_buffett_shortlist,
+)
+from stock_selection import (
+    HORIZONS, candidate_pool, horizon_score, tradable_candidates,
+)
+
 pd.set_option('future.no_silent_downcasting', True)
 
-HORIZONS = [1, 3, 7, 31, 127]
 CLOSE_COLS = [f'close_{h}' for h in HORIZONS]
 DAYS_INPUT = 127 * 7
 
@@ -20,16 +28,9 @@ from factor_pool import add_pool_factors  # noqa: E402
 NEW_FACTOR_H5 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'factor_screen', 'new_factors.h5')
 
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根（本脚本在 <root>/<model>/）
 VERBOSE = '--verbose' in sys.argv    # 默认只打摘要行；加 --verbose 才打整张表（旧行为）
 
-# 市场 -> 交易所列表 / 产物文件后缀：美股 + A 股两套独立管线，不混横截面
-MARKET_EXCHANGES = {'CN': ['SHZ', 'SHH'], 'US': ['AMEX', 'NASDAQ', 'NYSE']}
-MARKET_SUFFIX = {'CN': '', 'US': '_us'}
-
-# 数据闸门（2026-10-31）：买入池的最低收盘价。A股 ¥1 / 美股 $1，都是两地交易所的退市线，
-# 低于它的一般是仙股或已进入退市程序的票。
-MIN_CLOSE = 1.0
+from market_config import MARKET_EXCHANGES, MARKET_SUFFIX, MIN_MEDIAN_TURNOVER
 
 def load_new_factors():
     store = pd.HDFStore(NEW_FACTOR_H5, mode='r')
@@ -128,9 +129,9 @@ def add_technical_factor(data):
     return data
 
 
-def load_model(device):
-    model_name = os.path.join(os.path.dirname(__file__), 'one.pt')
-    return torch.load(model_name, weights_only=False).to(device)
+def load_model(device, model_path=None):
+    model_name = model_path or os.path.join(os.path.dirname(__file__), 'one.pt')
+    return torch.load(model_name, map_location=device, weights_only=False).to(device)
 
 
 def prepare_input(daily_group, device):
@@ -206,90 +207,88 @@ def compute_aligned_updown(df):
     让 5 个 horizon 等权，避免尺度大的 horizon 暗中主导 up_down。
     （调用方已按市场拆好数据，这里只需按日期分组。）
     """
-    zs = []
-    for h in HORIZONS:
-        col = f'close_{h}'
-        g = df.groupby('date')[col]
-        z = (df[col] - g.transform('mean')) / (g.transform('std') + 1e-8)
-        zs.append(z)
-    return sum(zs)
+    return horizon_score(df)
 
 
-def raise_on_empty_merge(merged, left_dates, right_dates, source):
-    """按 (symbol, date) inner merge 后为空时报错。
-
-    merge 为空基本只有一个原因：上游股票池（two/schloss）没跟着日线数据一起刷新，
-    日期错位导致两边 (symbol, date) 完全不相交。以前这种情况会静默写出空 CSV，
-    一路传到 buy_predict.csv 才在 send_candidates 里以 IndexError 的形式爆出来，
-    这里直接报出两边的日期，定位更快。
-    """
-    if not merged.empty:
-        return
-    left_set, right_set = set(left_dates), set(right_dates)
-    raise RuntimeError(
-        f"与 {source} 按 (symbol, date) 合并后无任何匹配：\n"
-        f"  本次预测日期: {sorted(left_set)[:5]}（共 {len(left_set)} 个）\n"
-        f"  {source} 日期 : {sorted(right_set)[:5]}（共 {len(right_set)} 个）\n"
-        f"  日期交集: {sorted(left_set & right_set)[:5]}（共 {len(left_set & right_set)} 个）\n"
-        f"  请先确认 {source} 是否已随最新的日线数据一起刷新（schloss -> two -> one 顺序不能反）。"
-    )
-
-
-def get_one_candidates(market='CN', check_days=0, target_date=None):
+def get_one_candidates(market='CN', check_days=0, target_date=None, model_path=None,
+                       *, two_data=None, pool='union', write=True):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(device)
+    model = load_model(device, model_path=model_path)
 
     data_name = os.path.join(os.path.dirname(__file__), '../data/')
     exchanges = MARKET_EXCHANGES[market]
-    daily_data = pd.concat(
-        [pd.read_csv(data_name + ex + '/daily_' + ex.lower() + '.csv') for ex in exchanges],
-        axis=0).reset_index(drop=True)
-    if target_date is not None:
-        daily_data = daily_data[daily_data['date'] <= int(target_date)].reset_index(drop=True)
-    if FACTOR_MODE in ('plan1', 'plan2', 'plan1_ts', 'plan2_ts'):
-        daily_data = merge_new_factors(daily_data)
-
-    two_data = pd.read_csv(data_name + f'../two/two_predict{MARKET_SUFFIX[market]}.csv')
-    # 2026-10-30：三个头不透传；保留 two 的 up_down（毛利口径砍半值 = gpMed7×总资产/市值×100），
-    # 改名 up_down_gp 以免和 one 的 up_down（择时分）冲突，透传到 buy_predict.csv。
-    two_data.drop(columns=['gpMed7', 'revMed7', 'taMed7'], inplace=True)
-    # 本文件已按市场拆分，直接取本市场中位数
-    two_data = two_data[two_data['up_down'] > two_data['up_down'].median()].reset_index(drop=True)
+    if two_data is None:
+        two_data = pd.read_csv(data_name + f'../two/two_predict{MARKET_SUFFIX[market]}.csv')
+    if pool == 'buffett' and BUFFETT_SCORE in two_data:
+        two_data = two_data.loc[two_data[BUFFETT_SCORE].notna()]
+    wanted = set(two_data['symbol'])
+    parts = []
+    sessions = set()
+    for ex in exchanges:
+        path = data_name + f'{ex}/daily_{ex.lower()}.csv'
+        for chunk in pd.read_csv(path, chunksize=250_000):
+            if target_date is not None:
+                chunk = chunk.loc[chunk['date'].le(int(target_date))]
+            sessions.update(chunk['date'].dropna().unique())
+            parts.append(chunk.loc[chunk['symbol'].isin(wanted)])
+    if check_days < 0 or len(sessions) <= check_days:
+        raise ValueError(f'{market} 日线无法满足 check_days={check_days}')
+    latest_date = sorted(sessions)[-1 - check_days]
+    daily_data = pd.concat(parts, ignore_index=True)
+    daily_data = daily_data.loc[daily_data['date'].le(latest_date)]
+    daily_data = daily_data.drop_duplicates(['symbol', 'date'], keep='last').sort_values(['symbol', 'date'])
+    if pool == 'buffett':
+        if BUFFETT_SCORE not in two_data:
+            # Rebuild the shortlist from older cached forecasts using the current formula.
+            shortlist = prepare_buffett_shortlist(two_data, daily_data, market, int(latest_date), DAYS_INPUT)
+            two_data = two_data.drop(columns=['median_turnover_20'], errors='ignore')
+            two_data = two_data.merge(shortlist, on=['symbol', 'date', 'endDate'], validate='one_to_one')
+        elif not two_data['date'].eq(latest_date).all():
+            raise RuntimeError(f'{market} 的 Buffett 校验结果与 one 行情日期不一致')
+        two_data = two_data.loc[two_data['date'].eq(latest_date)].drop(columns=['buffett'])
+        two_data = two_data.rename(columns={BUFFETT_SCORE: 'buffett'})
+        eligible_count = len(two_data)
+    else:
+        eligible = tradable_candidates(two_data, daily_data, market, int(latest_date), DAYS_INPUT,
+                                       require_turnover=False)
+        if eligible.empty:
+            raise RuntimeError(f'{market} 在 {int(latest_date)} 没有通过交易资格检查的候选，请核对 two 和日线日期')
+        eligible_count = len(eligible)
+        if pool != 'all':
+            floor = MIN_MEDIAN_TURNOVER[market]
+            liquid = eligible['median_turnover_20'].ge(floor)
+            print(f'[one] {market} 成交额门槛 {floor:,}：{int(liquid.sum())}/{len(eligible)} 只通过', flush=True)
+            eligible = eligible.loc[liquid]
+        two_data = candidate_pool(eligible, pool)
+    two_data = two_data.drop(columns=['gpMed7', 'fcfMed7', 'eqMed7'], errors='ignore')
     two_data = two_data.rename(columns={'up_down': 'up_down_gp'})
-    two_data = two_data.sort_values('buffett', ascending=False).reset_index(drop=True)
-    buffett_list = two_data['symbol'].to_list()
-
-    groups = list(daily_data.groupby('symbol'))
+    daily_data = daily_data.loc[daily_data['symbol'].isin(two_data['symbol'])]
+    if FACTOR_MODE in ('plan1', 'plan2', 'plan1_ts', 'plan2_ts') and not daily_data.empty:
+        daily_data = merge_new_factors(daily_data)
+    groups = daily_data.groupby('symbol', sort=False)
     t0 = time.time()
-    print(f'[one] 候选预测：日线 {len(groups)} 只 -> two 池筛后 {len(buffett_list)} 只', flush=True)
+    print(f'[one] {market} {int(latest_date)}：{eligible_count} 只合格，预测 {len(two_data)} 只', flush=True)
     predict_list = []
-    for i in tqdm(range(len(groups))):
-        symbol = groups[i][0]
-        if symbol not in buffett_list:
-            continue
-        daily_group = groups[i][1].reset_index(drop=True)
-        if check_days != 0:
-            daily_group = daily_group.iloc[:-check_days].reset_index(drop=True)
+    for symbol, daily_group in tqdm(groups):
         daily_group = daily_group.iloc[-DAYS_INPUT:].reset_index(drop=True)
-        if len(daily_group) != DAYS_INPUT:
-            continue
-        date = daily_group['date'].iloc[-1]
-
         daily_input = prepare_input(daily_group, device)
         close_preds = predict_close_raw(model, daily_input)
-        predict_list.append(build_predict_result(symbol, date, close_preds))
+        predict_list.append(build_predict_result(symbol, latest_date, close_preds))
 
-    predict_data = pd.DataFrame(predict_list)
-    predict_dates = predict_data['date'].tolist() if 'date' in predict_data.columns else []
-    predict_data = pd.merge(predict_data, two_data, on=['symbol', 'date'], how='inner').dropna().reset_index(drop=True)
-    raise_on_empty_merge(predict_data, predict_dates, two_data['date'].tolist(), 'two/two_predict.csv')
+    predict_data = pd.DataFrame(predict_list, columns=['symbol', 'date', *CLOSE_COLS, 'up_down'])
+    predict_data = predict_data.loc[np.isfinite(predict_data[CLOSE_COLS].to_numpy(dtype=float)).all(axis=1)]
+    predict_data = predict_data.merge(two_data, on=['symbol', 'date'], validate='one_to_one')
+    if predict_data.empty and not two_data.empty:
+        raise RuntimeError(f'{market} 的 one 预测均无效')
     predict_data['up_down'] = compute_aligned_updown(predict_data)
     predict_data = predict_data.sort_values('buffett', ascending=False).reset_index(drop=True)
     one_predict_name = os.path.join(os.path.dirname(__file__), f'one_predict{MARKET_SUFFIX[market]}.csv')
     print(f'[one] 完成：{len(predict_data)} 行 × {predict_data.shape[1]} 列 -> '
           f'{os.path.relpath(one_predict_name, ROOT)}（{time.time()-t0:.1f}s）', flush=True)
     if VERBOSE: print(predict_data)
-    predict_data.to_csv(one_predict_name, index=False)
+    if write:
+        predict_data.to_csv(one_predict_name, index=False)
+    return predict_data
 
 
 def get_one_all(check_days=0):
@@ -333,55 +332,26 @@ def get_one_all(check_days=0):
     predict_data.to_csv(one_predict_name, index=False)
 
 
-def refresh_buy(market='CN', target_date=None):
-    get_one_candidates(market, target_date=target_date)
-    data_name = os.path.join(os.path.dirname(__file__), '../data/')
-    exchanges = MARKET_EXCHANGES[market]
-    daily_data = pd.concat(
-        [pd.read_csv(data_name + ex + '/daily_' + ex.lower() + '.csv') for ex in exchanges],
-        axis=0).reset_index(drop=True)
-    if target_date is not None:
-        daily_data = daily_data[daily_data['date'] <= int(target_date)].reset_index(drop=True)
-    latest_date = daily_data['date'].max()
-    daily_data = daily_data[daily_data['date'] == latest_date].copy().reset_index(drop=True)
-    daily_data.drop(columns=['open', 'low', 'high', 'volume'], inplace=True)
+def refresh_buy(market='CN', target_date=None, model_path=None):
+    two_path = os.path.join(ROOT, 'two', f'two_predict{MARKET_SUFFIX[market]}.csv')
+    two_data = pd.read_csv(two_path)
+    signal_date = int(two_data['date'].max()) if target_date is None else int(target_date)
+    buy_data = get_one_candidates(market, target_date=signal_date, model_path=model_path,
+                                  two_data=two_data, pool='buffett')
+    write_buy_candidates(buy_data, market)
 
-    buy_data = pd.read_csv(data_name + f'../one/one_predict{MARKET_SUFFIX[market]}.csv')
-    if buy_data.empty:
-        raise RuntimeError(
-            "one_predict.csv 为空（本次没有任何候选通过筛选）。"
-            "不要写出空的 buy_predict.csv，否则下游会以 IndexError 的形式报错。"
-        )
 
-    # ============ 数据闸门（2026-10-31）：剔除退市/停牌/仙股/缺字段的垃圾票 ============
-    # 背景：退市/停牌股的最后日线日期会停在很早以前（美股实测有 110 只过期票，最早到 2016 年），
-    # 它们会带着旧日期混进池子、污染 buffett 排序，甚至 up_down 为 NaN。这里只做「纯正确性」过滤：
-    # 不动估值公式、不碰量纲（EC/CMTV 那类极端值留待第二步 rank 标准化处理，一刀切会误杀 BRK-B 等金融股）。
-    n0 = len(buy_data)
-    # 1) 日期对齐：只留「最新交易日」的票。
-    buy_data = buy_data[buy_data['date'] == latest_date].reset_index(drop=True)
-    n_stale = n0 - len(buy_data)
-    # 2) 仙股过滤：收盘价低于退市线（A股 ¥1 / 美股 $1）。
-    buy_data = buy_data[buy_data['close'] >= MIN_CLOSE].reset_index(drop=True)
-    n_penny = n0 - n_stale - len(buy_data)
-    # 3) 关键字段缺失剔除：排序依赖 up_down / buffett / dcf / schloss，任一是 NaN 都不能放行。
-    buy_data = buy_data.dropna(subset=['up_down', 'buffett', 'dcf', 'schloss']).reset_index(drop=True)
-    n_nan = n0 - n_stale - n_penny - len(buy_data)
-    if buy_data.empty:
-        raise RuntimeError(
-            f"数据闸门后 buy_predict 为空（{market}）：原 {n0} 只里没有 date == {latest_date} 的票。"
-            "通常是日线已更新、而 two/one 未随最新日线重跑导致的日期错位。"
-        )
-    print(f'[one] 数据闸门：{n0} -> {len(buy_data)} 只'
-          f'（退市/停牌 {n_stale}、仙股 {n_penny}、缺字段 {n_nan}）', flush=True)
-
-    buy_data = buy_data.sort_values('buffett', ascending=False).reset_index(drop=True)
-    buy_data = buy_data.sort_values('up_down', ascending=False).reset_index(drop=True)
-    # 精简列（2026-10-27 用户定案）：关键信息 + 最终决定值 + two 的砍半值 + 各模型决定值。
-    #   symbol/date/endDate/close = 基本信息；buffett/up_down = 最终决定值；
-    #   up_down_gp = two 的毛利口径砍半值（gpMed7×总资产/市值×100）；dcf/growth_death/zero/schloss = 其余模型决定值。
-    buy_data = buy_data[['symbol', 'date', 'endDate', 'close', 'buffett', 'up_down',
-                         'up_down_gp', 'dcf', 'growth_death', 'zero', 'schloss']]
+def write_buy_candidates(buy_data, market, valuation='buffett'):
+    buy_data = buy_data.sort_values(['up_down', valuation, 'symbol'], ascending=[False, False, True])
+    columns = ['symbol', 'date', 'endDate', 'close', 'buffett', 'up_down', 'up_down_gp', 'dcf',
+               'growth_death', 'zero', 'schloss', *CLOSE_COLS, 'median_turnover_20']
+    if 'netAssetValuePerShare' in buy_data:
+        columns.append('netAssetValuePerShare')
+    if BUFFETT_GP_CHANGE in buy_data:
+        columns.append(BUFFETT_GP_CHANGE)
+    if valuation != 'buffett':
+        columns.extend([valuation, 'normalized_fcff', 'enterprise_value'])
+    buy_data = buy_data[columns]
     buy_predict_name = os.path.join(os.path.dirname(__file__), f'../buy_predict{MARKET_SUFFIX[market]}.csv')
     print(f'[one] buy_predict.csv：{len(buy_data)} 行 × {buy_data.shape[1]} 列 -> '
           f'{os.path.relpath(buy_predict_name, ROOT)}', flush=True)

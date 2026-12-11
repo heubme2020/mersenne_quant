@@ -7,7 +7,7 @@
 
 ## 头布局
 
-本文件取 `two_labels` 的 u9 = gpMedP3F/revMedP3F/taMedP3F（3 字段 × 1 期限）。
+本文件取 `two_labels` 的 u9 = gpMedP3F/fcfMedP3F/eqMedP3F（3 字段 × 1 期限，毛利/FCF/净资产）。
 `TwoNet(n_fields=3, n_horizons=1)` 与现有 `two/two.pt`（3 头）同构；类体、__init__ 默认值、
 forward 逐字保留自旧实验线的模型定义。
 

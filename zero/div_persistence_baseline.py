@@ -1,14 +1,14 @@
 """
-roe_persistence_baseline.py — 对照实验：ROE 持续性本身能解释多少预测力。
+div_persistence_baseline.py — 对照实验：股息/净资产（divEquity100）持续性本身能解释多少预测力。
 
-问题：zero 改成「预测未来 7 季 roe100 中位数」后，测试逐日 IC 高达 +0.60。这个强信号有多少
-来自「ROE 自相关」（现在赚钱的公司下 7 季仍赚钱），而不是模型（7 个比率）的贡献？
+问题：zero 改成「预测未来 7 季 divEquity100 最大值」后，若测试逐日 IC 仍高，这个强信号有多少来自
+「股息持续性」（现在派息慷慨的公司下 7 季仍慷慨），而不是模型（7 个比率）的贡献？
 
-做法：在**同一批测试股票**上，用「当期 roe100（quarter j）」直接当预测值，去预测「未来
-7 季 roe100 中位数（j+1..j+7）」，算横截面 Spearman IC / ICIR。这个数就是「朴素 ROE 屏幕」的
-天花板参考——若它与模型的 0.60 差不多，说明模型几乎没加成；若明显低于 0.60，说明模型有边际价值。
+做法：在**同一批测试股票**上，用「当期 divEquity100（quarter j）」直接当预测值，去预测「未来
+7 季 divEquity100 最大值（j+1..j+7）」，算横截面 Spearman IC / ICIR。这个数就是「朴素股息屏幕」的
+天花板参考——若它与模型的 IC 差不多，说明模型几乎没加成；若明显更低，说明模型有边际价值。
 
-口径与 gen_train_data.py 完全一致：每季 roe100 先 clip ±127，标签 = 未来 7 季中位数，
+口径与 gen_train_data.py 完全一致：每季 divEquity100 先 clip ±127，标签 = 未来 7 季最大值，
 截面要求当天样本数 >= 5。
 """
 import os
@@ -22,26 +22,19 @@ try:
 except Exception:
     pass
 
-from zero_features import FUTURE_QUARTERS, CLIP_VALUE, ROE100_COL
+from zero_features import FUTURE_QUARTERS, CLIP_VALUE, DIV_EQUITY_COL
+from zero_metrics import rank_ic
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIN_STOCKS = 5
 
 
-def rank_ic(pred, target):
-    if pred.std() == 0 or target.std() == 0:
-        return float('nan')
-    rp = np.argsort(np.argsort(pred))
-    rt = np.argsort(np.argsort(target))
-    return float(np.corrcoef(rp, rt)[0, 1])
-
-
-def future_median_7(vals):
-    """vals: 每股按 endDate 升序的 roe100 数组（已 clip）。返回未来 7 季中位数数组。"""
+def future_max_7(vals):
+    """vals: 每股按 endDate 升序的 divEquity100 数组（已 clip）。返回未来 7 季最大值数组。"""
     n = len(vals)
     out = np.full(n, np.nan)
     for j in range(n - FUTURE_QUARTERS):
-        out[j] = np.median(vals[j + 1: j + 1 + FUTURE_QUARTERS])
+        out[j] = np.max(vals[j + 1: j + 1 + FUTURE_QUARTERS])
     return out
 
 
@@ -69,22 +62,20 @@ def main():
         if not os.path.exists(csvf):
             print(f'[skip] {ex}: no indicator csv', flush=True)
             continue
-        df = pd.read_csv(csvf, usecols=['symbol', 'endDate', ROE100_COL])
+        df = pd.read_csv(csvf, usecols=['symbol', 'endDate', DIV_EQUITY_COL])
         df = df[df['symbol'].isin(want_symbols)]
         df = df.sort_values(['symbol', 'endDate']).reset_index(drop=True)
-        df[ROE100_COL] = df[ROE100_COL].astype(float).clip(-CLIP_VALUE, CLIP_VALUE)
-        n_before = len(df)
+        df[DIV_EQUITY_COL] = df[DIV_EQUITY_COL].astype(float).clip(-CLIP_VALUE, CLIP_VALUE)
         for sym, g in df.groupby('symbol'):
             g = g.sort_values('endDate')
-            vals = g[ROE100_COL].values
-            med = future_median_7(vals)
-            mask = ~np.isnan(med)
+            vals = g[DIV_EQUITY_COL].values
+            mx = future_max_7(vals)
+            mask = ~np.isnan(mx)
             rows.append(pd.DataFrame({
                 'endDate': g['endDate'].values[mask],
-                'cur_roe': vals[mask],
-                'label': med[mask],
+                'cur_div': vals[mask],
+                'label': mx[mask],
             }))
-        print(f'[{ex}] 测试股票 {len(want_symbols)}，命中行 {n_before}，样本 {sum(len(r) for r in rows[-len(want_symbols):])}', flush=True)
 
     if not rows:
         print('无样本')
@@ -96,15 +87,14 @@ def main():
     for d, g in all_df.groupby('endDate'):
         if len(g) < MIN_STOCKS:
             continue
-        ic = rank_ic(g['cur_roe'].values, g['label'].values)
+        ic = rank_ic(g['cur_div'].values, g['label'].values)
         if not np.isnan(ic):
             daily.append(ic)
     daily = np.array(daily)
     if len(daily):
         ic = float(np.nanmean(daily))
         icir = ic / np.nanstd(daily) if np.nanstd(daily) > 0 else float('nan')
-        print(f'[BASELINE] 当期 roe100 -> 未来 7 季中位数：逐日IC={ic:+.4f}  逐日ICIR={icir:+.4f}  (n_dates={len(daily)})')
-        print(f'[对照]    zero 模型：逐日IC=+0.6005  逐日ICIR=+3.7475  (n_dates=156)')
+        print(f'[BASELINE] 当期 divEquity100 -> 未来 7 季最大值：逐日IC={ic:+.4f}  逐日ICIR={icir:+.4f}  (n_dates={len(daily)})')
     else:
         print('无可用的截面')
 

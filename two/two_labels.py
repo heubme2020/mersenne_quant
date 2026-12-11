@@ -39,9 +39,11 @@ ROOT = os.path.abspath(os.path.join(HERE, '..'))
 DATA = os.path.join(ROOT, 'data')
 
 # ---- u9 的参数（前向 7 季、过去 3 季）----
-# 三个标签头 = 毛利 / 营收 / 总资产 的「前后中位数变化 ÷ 总资产[jc]」。
-FIELDS = ['grossProfit', 'revenue', 'totalAssets']
-TAG = {'grossProfit': 'gpMed', 'revenue': 'revMed', 'totalAssets': 'taMed'}
+# 三个标签头 = FCF / 毛利 / 净资产 的「前后中位数变化 ÷ 总资产[jc]」。
+# 顺序与 seven 对齐（seven = fcf/grossProfit/netasset），毛利在第 1 位。
+# 下游 get_two_predict 的 buffett③ 用毛利头，注意它现在在 heads[1]（不是 heads[0]）。
+FIELDS = ['freeCashFlow', 'grossProfit', 'totalStockholdersEquity']
+TAG = {'freeCashFlow': 'fcfMed', 'grossProfit': 'gpMed', 'totalStockholdersEquity': 'eqMed'}
 HORIZONS = [7]
 PAST_WIN = 3
 # 头名（展平顺序 = 字段优先）：过去 P3 季 / 前向 F7 季 -> 'gpMedP3F' 等。
@@ -50,6 +52,10 @@ HEAD_NAMES = [f'{TAG[c]}P{PAST_WIN}F' for c in FIELDS]
 N_HEADS = len(HEAD_NAMES)
 
 # ---- u1 的 ok 门 ----
+# ok 门**故意**沿用 u1 的原始字段（毛利/营收/总资产），不和 FIELDS 一起换成 FCF/净资产：
+# ok 门决定 (symbol, 锚点) 行集，且 yoy_delta 要求分母 X[j-3]>0；FCF 常年为负会把这门
+# 大面积误杀。所以 ok 门单独用恒正的三个存量/流量字段，行集与旧线保持一致。
+OK_FIELDS = ['grossProfit', 'revenue', 'totalAssets']
 OK_HORIZONS = [1, 3, 7]      # labels.py:HORIZONS —— 与 variant 无关，恒为 1/3/7
 BACK = 3                     # labels.py:BACK（j-3 与 j+1 是同一个日历季）
 CLIP = 127.0                 # labels.py:CLIP（与 three/seven 的标签口径一致）
@@ -73,7 +79,10 @@ def load_panel(exchange):
                       usecols=['symbol', 'endDate', 'grossProfit', 'revenue'])
     bal = pd.read_csv(os.path.join(DATA, exchange.upper(), f'balance_{ex}.csv'),
                       usecols=['symbol', 'endDate', 'totalAssets', 'totalStockholdersEquity'])
+    cf = pd.read_csv(os.path.join(DATA, exchange.upper(), f'cashflow_{ex}.csv'),
+                     usecols=['symbol', 'endDate', 'freeCashFlow'])
     p = inc.merge(bal, on=['symbol', 'endDate'], how='outer')
+    p = p.merge(cf, on=['symbol', 'endDate'], how='outer')
     p['symbol'] = p.symbol.astype(str)
     p = p[p.endDate.astype(str).str[4:].isin(['0331', '0630', '0930', '1231'])]
     p = p.drop_duplicates(subset=['symbol', 'endDate'], keep='last')
@@ -104,10 +113,11 @@ def _ok_mask(p):
 
     fields = variants.fields_for('u1') = {gpDelta/revDelta/taDelta} -> 三个字段；
     期限恒为 labels.py 的 HORIZONS = [1,3,7]。所以 ok ⟺ 3 字段 × 3 期限的 y 全有限。
+    （这里迭代 OK_FIELDS 而不是 FIELDS：FIELDS 已换成毛利/FCF/净资产，见模块头注释。）
     """
     g = p.groupby('symbol', sort=False)
     ok = pd.Series(True, index=p.index)
-    for c in FIELDS:
+    for c in OK_FIELDS:
         for h in OK_HORIZONS:
             fwd = g[c].transform(
                 lambda x, h=h: x.shift(-1).rolling(h, min_periods=h).sum().shift(-(h - 1)))

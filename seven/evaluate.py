@@ -5,7 +5,7 @@ evaluate.py — 样本外(out-of-time)排序能力评估，用于横向对比不
   1. 读取 train/ 文件夹里的 .h5 样本（每个文件已含模型输入 + 真实 9 个标签）
   2. 只取 endDate 在指定测试期内的样本（样本外测试集）
   3. 跑模型得到 [batch, 3(branch), 3(horizon)] 预测，和真实标签按 endDate 横截面对比
-  4. 对每个分支（fcf/dividend/netasset）分别输出各 horizon 及合并分的 Rank IC / ICIR / 分档回测
+  4. 对每个分支（fcf/grossProfit/netasset）分别输出各 horizon 及合并分的 Rank IC / ICIR / 分档回测
   5. 可选：和上一版 per-date IC 结果做逐日期配对比较（默认比 fcf 分支的合并分，即实际排序分数）
 
 ★★★ 必读前提 ★★★
@@ -22,6 +22,7 @@ endDate 用整数比较（你的数据是什么整数格式就传什么，如 YY
 """
 
 import os
+import sys
 import math
 import argparse
 import datetime
@@ -32,6 +33,7 @@ import torch
 
 # 必须 import 模型类：torch.load 整模型(whole-model pickle)反序列化时需要类在命名空间里
 from seven_model import SEVEN, BRANCHES, HORIZONS, HORIZON_NAMES, label_columns  # noqa: F401
+from seven_inputs import PER_SHARE_COLS, legacy_from_asinh
 
 try:
     from tqdm import tqdm
@@ -95,10 +97,24 @@ def list_test_files(train_folder, test_start, test_end, symbols=None):
 # --------------------------------------------------------------------------- #
 # 批量推理：读 .h5 -> 攒成 batch -> 过模型 -> 收集预测与真实标签
 # --------------------------------------------------------------------------- #
+def _raw_per_share(values):
+    """h5 里的每股值 -> 原始币值。新口径（asinh）取 sinh；旧口径（|值| 远超 asinh 的量级）原样返回。"""
+    v = np.asarray(values, dtype=np.float64)
+    return v if np.nanmax(np.abs(v)) > 50 else np.sinh(v)
+
+
+def ttm_baseline(data):
+    """朴素基线：分母换成总资产后，h5 里没有原始总资产（每股值只有净资产/每股FCF），
+    无法算「过去4季FCF/总资产」的朴素基线，故全部置 NaN（下游只消费 fcf 基线，对照会自动跳过）。"""
+    return np.full((len(BRANCHES), len(HORIZONS)), np.nan)
+
+
 @torch.no_grad()
 def run_predictions(model, files, device, batch_size):
     rows = []
     buf_x, buf_meta = [], []
+    # 输入口径：新模型（per_share_asinh=True）直接吃 h5；旧模型把每股值还原成旧口径（sinh 再 ±8191 截断）
+    legacy = not getattr(model, 'per_share_asinh', False)
 
     def flush():
         if not buf_x:
@@ -106,7 +122,7 @@ def run_predictions(model, files, device, batch_size):
         x = torch.tensor(np.stack(buf_x)).float().to(device)
         out = model(x)  # [B, 3(branch), 3(horizon)]
         out = out.detach().cpu().numpy()
-        for i, (sym, end, labels) in enumerate(buf_meta):
+        for i, (sym, end, labels, base) in enumerate(buf_meta):
             row = {'symbol': sym, 'endDate': end}
             for bi, b in enumerate(BRANCHES):
                 for hi, h in enumerate(HORIZON_NAMES):
@@ -115,6 +131,9 @@ def run_predictions(model, files, device, batch_size):
                 # 每个分支的合并分 = 三个期限求和（fcf 分支的合并分即实际排序用的分数）
                 row[f'pred_{b}_combined'] = out[i, bi, :].sum()
                 row[f'real_{b}_combined'] = labels[bi * len(HORIZON_NAMES):(bi + 1) * len(HORIZON_NAMES)].sum()
+                for hi, h in enumerate(HORIZON_NAMES):
+                    row[f'base_{b}_{h}'] = base[bi, hi]
+                row[f'base_{b}_combined'] = base[bi, :].sum()
             rows.append(row)
         buf_x.clear()
         buf_meta.clear()
@@ -124,10 +143,13 @@ def run_predictions(model, files, device, batch_size):
             data = pd.read_hdf(path)
         except Exception:
             continue  # 跳过损坏文件
-        x = data.iloc[:, :-NUM_LABELS].values.astype('float32')   # 特征（最后 9 列是标签）
+        feats = data.iloc[:, :-NUM_LABELS]
+        x = feats.values.astype('float32')   # 特征（最后 9 列是标签）
+        if legacy and np.nanmax(np.abs(feats[PER_SHARE_COLS].values)) <= 50:
+            x = legacy_from_asinh(x, feats.columns)
         labels = data.iloc[0, -NUM_LABELS:].values.astype('float32')  # branch-major 顺序的 9 个标签
         buf_x.append(x)
-        buf_meta.append((sym, end, labels))
+        buf_meta.append((sym, end, labels, ttm_baseline(feats)))
         if len(buf_x) >= batch_size:
             flush()
     flush()
@@ -174,6 +196,14 @@ def decile_backtest(df, pred_col, real_col, q, min_stocks):
         return None
     # (档位 × 日期) 取每档跨日期均值，等权各期
     return pd.concat(per_date, axis=1).mean(axis=1)
+
+
+_MARKETS = {'CN': {'SHZ', 'SHH'}, 'US': {'AMEX', 'NASDAQ', 'NYSE'},
+            'EU': {'PAR', 'XETRA', 'FSX', 'LSE', 'STO', 'WSE', 'SIX', 'OSL'}}
+
+
+def _market_of(ex):
+    return next((m for m, s in _MARKETS.items() if ex in s), '其它')
 
 
 # --------------------------------------------------------------------------- #
@@ -321,6 +351,27 @@ def evaluate_model(model_path, train_folder, test_symbols=None, name='model',
         print(f"  多空价差 (最高档 - 最低档): {spread:>10.4f}")
     print("  注：combined 是三段嵌套累加和(早期季度被重复计入)，两边口径一致，IC 仍可比。")
 
+    # 对照与拆分（2026-12-01）：fcf 分支对朴素 TTM 基线、分市场、分时段。
+    # 行首用「对照」而不是 fcf/…，避免被 refresh_models 的 `^fcf/combined` 正则误抓。
+    df['market'] = df['symbol'].str.split(':').str[0].map(_market_of)
+    df['period'] = np.where(df['endDate'] < 20100101, '<=2009', '2010+')
+    print("\nfcf 分支：模型 vs 朴素 TTM 基线（过去 4 季 FCF/净资产 × h/4），逐日 Rank IC 均值 / MAE")
+    print(f"{'对照 子集':<16}{'期限':<12}{'模型IC':>8}{'基线IC':>8}{'模型MAE':>10}{'基线MAE':>10}{'样本':>8}")
+    subsets = [('全部', df)] + [(f'市场={m}', g) for m, g in df.groupby('market')] \
+        + [(f'时段={p}', g) for p, g in df.groupby('period')]
+    for sub_name, sub in subsets:
+        for h in HORIZON_NAMES + ['combined']:
+            pc, rc, bc = f'pred_fcf_{h}', f'real_fcf_{h}', f'base_fcf_{h}'
+            g = sub.loc[sub[[pc, rc, bc]].notna().all(axis=1)]
+            if len(g) < 100:
+                continue
+            ic_m = summarize(per_date_ic(g, pc, rc, min_stocks))['ic']
+            ic_b = summarize(per_date_ic(g, bc, rc, min_stocks))['ic']
+            print(f"对照 {sub_name:<13}{h:<12}{ic_m:>8.4f}{ic_b:>8.4f}"
+                  f"{(g[pc] - g[rc]).abs().mean():>10.4f}{(g[bc] - g[rc]).abs().mean():>10.4f}{len(g):>8d}")
+            if sub_name == '全部':
+                summary[f'ic_fcf_{h}_ttm'] = ic_b
+
     print("\n判读提示：IC>0 且 ICIR 越大越稳；分档要尽量单调、价差要明显。"
           "\n标签横跨 31 季、日期高度自相关 -> 有效样本数远小于 n_dates，"
           "IC 差零点几个百分点很可能是噪声，别据此下结论。")
@@ -369,6 +420,12 @@ def evaluate_model(model_path, train_folder, test_symbols=None, name='model',
 
 
 def main():
+    # Windows 控制台默认 GBK，直接运行本脚本时中文/符号会乱码或报错
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
     args = parse_args()
     device = select_device()
     current_dir = os.path.dirname(os.path.abspath(__file__))

@@ -7,6 +7,7 @@ import datetime
 import csv
 from tqdm import tqdm
 import random
+from tempfile import NamedTemporaryFile
 
 pd.set_option('future.no_silent_downcasting', True)
 
@@ -112,20 +113,23 @@ def get_exchange_indicator_data(exchange):
     os.makedirs(data_exchange_folder, exist_ok=True)
     table_name = 'indicator_' + exchange.lower()
     file_name = os.path.join(data_exchange_folder, table_name + '.csv')
-    if os.path.exists(file_name):
-        os.remove(file_name)
-
     print(table_name + ' ...')
 
-    Session = sessionmaker(bind=engine)
-    session = Session()
-
-    sql = "SELECT * FROM " + table_name
-    indicator_data = pd.read_sql(sql, session.connection())
+    with sessionmaker(bind=engine)() as session:
+        indicator_data = pd.read_sql('SELECT * FROM ' + table_name, session.connection())
     # 从第三列开始，将object类型转换为float64
     for col in indicator_data.columns[2:]:
         indicator_data[col] = pd.to_numeric(indicator_data[col], errors='coerce')
-    indicator_data.to_csv(file_name, index=False, quoting=csv.QUOTE_NONNUMERIC)
+    with NamedTemporaryFile(mode='w', encoding='utf-8', newline='', dir=data_exchange_folder,
+                            prefix='.indicator-', delete=False) as temporary:
+        try:
+            indicator_data.to_csv(temporary, index=False, quoting=csv.QUOTE_NONNUMERIC)
+            temporary.close()
+            os.replace(temporary.name, file_name)
+        finally:
+            temporary.close()
+            if os.path.exists(temporary.name):
+                os.remove(temporary.name)
 
 def get_exchange_daily_data(exchange):
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -147,49 +151,19 @@ def get_exchange_daily_data(exchange):
     daily_data.to_csv(file_name, index=False, quoting=csv.QUOTE_NONNUMERIC)
 
 def get_mean_std_data(data):
-    mean_data = pd.DataFrame()
-    std_data = pd.DataFrame()
-    endDate_list = sorted(data['endDate'].unique())
-    col_names = []
-    for i in tqdm(range(1, len(endDate_list))):
-        endDate = endDate_list[i]
-        filtered_data = data[data['endDate'] <= endDate]
-        filtered_data = filtered_data.reset_index()
-        filtered_data.drop(columns=['index'], inplace=True)
-        #如果这个endDate股票数小于127，则放弃
-        groups = list(filtered_data.groupby('symbol'))
-        if len(groups) < 127:
+    means, deviations = [], []
+    columns = data.columns.drop(['symbol', 'endDate'])
+    for end_date in tqdm(sorted(data['endDate'].unique())[1:]):
+        history = data.loc[data['endDate'].le(end_date)]
+        if history['symbol'].nunique() < 127:
             continue
-        filtered_data = filtered_data.drop('symbol', axis=1)
-        col_names = filtered_data.columns.values
-        mean_list = [endDate]
-        std_list = [endDate]
-        for k in range(1, len(col_names)):
-            col_name = col_names[k]
-            mean_value = filtered_data[col_name].mean()
-            std_value = filtered_data[col_name].std()
-            threshold = 7
-            # 根据阈值筛选出异常值的索引
-            outlier_indices = filtered_data.index[abs(filtered_data[col_name] - mean_value) > threshold * std_value]
-            # 剔除包含异常值的行
-            filtered_data_cleaned = filtered_data.drop(outlier_indices)
-            filtered_data_cleaned = filtered_data_cleaned.reset_index(drop=True)
-            # 计算剔除异常值后的均值和方差
-            mean_cleaned = filtered_data_cleaned[col_name].mean()
-            std_cleaned = filtered_data_cleaned[col_name].std()
-            mean_list.append(mean_cleaned)
-            std_list.append(std_cleaned)
-        mean_dataframe = pd.DataFrame([mean_list])
-        std_dataframe = pd.DataFrame([std_list])
-        mean_data = pd.concat([mean_data, mean_dataframe])
-        std_data = pd.concat([std_data, std_dataframe])
-        mean_data = mean_data.reset_index()
-        mean_data.drop(columns=['index'], inplace=True)
-        std_data = std_data.reset_index()
-        std_data.drop(columns=['index'], inplace=True)
-    mean_data.columns = col_names
-    std_data.columns = col_names
-    return mean_data, std_data
+        values = history[columns]
+        outliers = values.sub(values.mean()).abs().gt(7 * values.std())
+        cleaned = values.mask(outliers)
+        means.append([end_date, *cleaned.mean()])
+        deviations.append([end_date, *cleaned.std()])
+    columns = ['endDate', *columns]
+    return pd.DataFrame(means, columns=columns), pd.DataFrame(deviations, columns=columns)
 
 
 def get_exchange_financial_data(exchange):
@@ -246,29 +220,33 @@ def get_data():
             print(exchange)
             get_exchange_financial_data(exchange)
             get_exchange_daily_data(exchange)
-        except:
+        except Exception as error:
+            print(f'{exchange} 导出失败 {error}', flush=True)
             failed_list.append(exchange)
 
-    print(failed_list)
+    print(f'Failed to process exchanges: {failed_list}', flush=True)
+    return failed_list
 
-def get_indicator_data():
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(BASE_DIR, 'data')
-    exchanges = sorted(d for d in os.listdir(data_dir)
-                       if os.path.isdir(os.path.join(data_dir, d)))
+def get_indicator_data(exchanges=None):
+    if exchanges is None:
+        data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+        exchanges = sorted(d for d in os.listdir(data_dir)
+                           if os.path.isdir(os.path.join(data_dir, d)))
     failed_list = []
     for exchange in exchanges:
         try:
             print(exchange)
             get_exchange_indicator_data(exchange)
-        except:
+        except Exception as error:
+            print(f'{exchange} 指标导出失败 {error}', flush=True)
             failed_list.append(exchange)
 
-    print(failed_list)   
+    print(failed_list)
+    return failed_list
 
 
 if __name__ == "__main__":
-    get_data()
+    raise SystemExit(1 if get_data() else 0)
 
 
 

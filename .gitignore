@@ -59,6 +59,14 @@ config_local.py
 *.err
 *_predict*.csv
 *_ic_by_date.csv
+last_sent_picks.json
+/candidate_runs/
+/model_releases/
+/.quant_locks/
+
+# ---- 运行日志目录 + 实验目录（2026-12-11 补，不入库）----
+retrain_logs/
+*/exp_*/
 
 # ---- Python / IDE ----
 __pycache__/

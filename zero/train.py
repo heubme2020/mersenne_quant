@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from zero_model import ZERO
+from zero_metrics import rank_ic
 from torch.utils.data import Dataset, DataLoader
 
 # Windows 控制台默认 GBK，而本文件会打印 `⚠️` / `🎉` 这类非 GBK 字符 —— 走到那条分支就会
@@ -59,19 +60,6 @@ def pairwise_rank_loss(pred, target, margin=0.1):
     return torch.relu(margin - pd_ * td.sign())[mask].mean()
 
 
-def rank_ic(pred, target):
-    """Spearman 秩相关（排序 IC）—— zero 的测试指标。
-
-    zero 是避雷模型，排序（哪些股票回撤风险更高）比回归误差更有意义，且能与另外四个模型的
-    排序指标（ICIR/IC）横向比较。pred/target 均为一维 numpy 数组。
-    """
-    if pred.std() == 0 or target.std() == 0:
-        return float('nan')           # 有一边是常量 -> 秩相关无定义
-    rp = np.argsort(np.argsort(pred))
-    rt = np.argsort(np.argsort(target))
-    return float(np.corrcoef(rp, rt)[0, 1])
-
-
 
 def select_device():
     """选择设备：优先 CUDA，但会实际跑一个 matmul 验证 kernel 可用，否则退回 CPU。
@@ -91,7 +79,12 @@ def train_zero_model():
     # --- 设备设置 ---
     device = select_device()
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    model_name = os.path.join(current_dir, 'zero.pt')
+    model_name = os.environ.get('QUANT_TRAIN_OUTPUT', os.path.join(current_dir, 'zero.pt'))
+    warm_start_path = os.environ.get('QUANT_TRAIN_SEED', model_name)
+    training_seed = os.environ.get('QUANT_TRAIN_RANDOM_SEED')
+    if training_seed is not None:
+        torch.manual_seed(int(training_seed))
+        np.random.seed(int(training_seed))
     model = ZERO([7, 3], [1, 1]).to(device)
     batch_size = 512
     train_folder = os.path.join(current_dir, 'train')
@@ -137,7 +130,8 @@ def train_zero_model():
 
     # 训练/验证：不固定随机——用全局 random（系统熵播种），每次运行划分不同
     rest_symbols = [s for s in symbols if s not in test_symbols]
-    random.shuffle(rest_symbols)
+    validation_seed = os.environ.get('VAL_SPLIT_SEED')
+    random.Random(int(validation_seed) if validation_seed is not None else None).shuffle(rest_symbols)
     train_length = int(len(rest_symbols) * 0.7)
     train_symbols = set(rest_symbols[:train_length])
     val_symbols = set(rest_symbols[train_length:])
@@ -158,13 +152,13 @@ def train_zero_model():
     val_dataset = Dataset(val_files)
     test_dataset = Dataset(test_files)      # 2026-09-26：测试集以前抽了却没用，现在补上评估
 
-    if os.path.exists(model_name):
-        loaded_model = torch.load(model_name, map_location=device, weights_only=False)
+    if os.path.exists(warm_start_path):
+        loaded_model = torch.load(warm_start_path, map_location=device, weights_only=False)
         if hasattr(loaded_model, 'input_proj'):
             model = loaded_model.to(device)
-            print('loaded existing ZERO model:', model_name)
+            print('loaded existing ZERO model:', warm_start_path)
         else:
-            print('old ZERO checkpoint detected, training the optimized model from scratch:', model_name)
+            print('old ZERO checkpoint detected, training the optimized model from scratch:', warm_start_path)
 
     criterion_mse = nn.MSELoss()
     learning_rate = 0.001

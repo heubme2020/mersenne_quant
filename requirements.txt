@@ -17,7 +17,10 @@ torch==2.5.1              # CPU 版；要 CUDA 就按 pytorch.org 的索引装�
 sqlalchemy==2.0.32        # MySQL 访问（get_stock_data.py / write_stock_data.py）
 pymysql                   # SQLAlchemy 的 mysql 驱动（DSN 里写的 mysql+pymysql://）
 certifi                   # write_stock_data.py 走 HTTPS 拉 FMP 数据用
+dnspython                 # Windows 使用指定物理网卡刷新时直连 DNS
 baostock                  # 可选：A 股日线的备用数据源（FMP 挂了才用，见 write_stock_data.py 的 try/except）
+tables                     # pandas HDF5 训练样本
+pyarrow                    # 三个财务模型汇总预测 CSV
 
 # ---- 分析 / 诊断 ----
 captum==0.8.0             # 特征重要性（积分梯度），*/get_features_importance.py 用

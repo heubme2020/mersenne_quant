@@ -193,7 +193,8 @@ def compute_loss(cvd, close_preds, data_fore, labels, criterion_mse):
 def train_one_model():
     device = select_device()
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    model_name = os.path.join(current_dir, MODEL_NAMES[LOSS_MODE])
+    model_name = os.environ.get('QUANT_TRAIN_OUTPUT', os.path.join(current_dir, MODEL_NAMES[LOSS_MODE]))
+    warm_start_path = os.environ.get('QUANT_TRAIN_SEED', model_name)
     train_folder = os.path.join(current_dir, TRAIN_DIR)
     h5_files = load_h5_files(train_folder)
     if not h5_files:
@@ -254,14 +255,15 @@ def train_one_model():
     train_dataset = Dataset(train_files, close_mean, close_std, aux_mean, aux_std)
     val_dataset = Dataset(val_files, close_mean, close_std, aux_mean, aux_std)
 
-    _seed = int(os.environ.get('TORCH_SEED', '0'))
+    _seed = int(os.environ.get('QUANT_TRAIN_RANDOM_SEED', os.environ.get('TORCH_SEED', '0')))
     if _seed:
         torch.manual_seed(_seed); np.random.seed(_seed); random.seed(_seed)
         print(f'[种子] TORCH_SEED={_seed}', flush=True)
     model = ONE([31, DAYS_INPUT]).to(device)
-    if os.path.exists(model_name):
-        model = torch.load(model_name, map_location=device, weights_only=False).to(device)
-        print('loaded existing model:', model_name)
+    if os.path.exists(warm_start_path):
+        model = torch.load(warm_start_path, map_location=device, weights_only=False).to(device)
+        set_output_scale(model, np.zeros_like(close_mean), np.ones_like(close_std))
+        print('loaded existing model:', warm_start_path)
 
     criterion_mse = nn.MSELoss()
     learning_rate = 0.001

@@ -9,7 +9,7 @@ from multiprocessing import cpu_count
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from zero_features import (
-    FEATURE_COLUMNS, LOOKBACK_QUARTERS, FUTURE_QUARTERS, ROE100_COL, CLIP_VALUE,
+    FEATURE_COLUMNS, LOOKBACK_QUARTERS, FUTURE_QUARTERS, DIV_EQUITY_COL, CLIP_VALUE,
 )
 
 # Windows 控制台默认 GBK，而本文件末尾会 print 一个 emoji（"🎉"）—— GBK 编不出来，
@@ -26,8 +26,9 @@ except Exception:
 pd.set_option('future.no_silent_downcasting', True)
 
 
-# 2026-11-24 改：zero 标签从 negMdd 换成「未来 7 季 roe100 中位数」，不再依赖日线价格，
-# 故 worker 无需读 daily。任务参数里只剩 group_tuple（每股一组的 indicator 行）。
+# 2026-11-24 改：zero 标签从 negMdd 换成「未来 7 季 roe100 中位数」，不再依赖日线价格。
+# 2026-11-25 改：标签再换成「未来 7 季 divEquity100 最大值」（股息/净资产）。
+# worker 无需读 daily。任务参数里只剩 group_tuple（每股一组的 indicator 行）。
 _W = {}
 
 
@@ -47,7 +48,7 @@ def process_group(group_tuple):
     train_folder = _W['train_folder']
 
     # 1. 数据清洗和准备
-    missing_columns = [col for col in FEATURE_COLUMNS + [ROE100_COL] if col not in group.columns]
+    missing_columns = [col for col in FEATURE_COLUMNS + [DIV_EQUITY_COL] if col not in group.columns]
     if missing_columns:
         print(f"Skip {symbol}, missing feature columns: {missing_columns}")
         return 0
@@ -67,18 +68,18 @@ def process_group(group_tuple):
     for j in range(LOOKBACK_QUARTERS - 1, group_data_length - FUTURE_QUARTERS):
         endDate = group['endDate'].iloc[j]
 
-        # 标签：未来 7 个季度 roe100 的中位数（先按 CLIP_VALUE 截断，防 ROE 极端值）
-        future_roe = (group[ROE100_COL]
+        # 标签：未来 7 个季度 divEquity100 的最大值（先按 CLIP_VALUE 截断，防极端值）
+        future_div = (group[DIV_EQUITY_COL]
                       .iloc[j + 1: j + 1 + FUTURE_QUARTERS]
                       .astype(float)
                       .clip(-CLIP_VALUE, CLIP_VALUE))
-        label = float(np.median(future_roe.values))
+        label = float(np.max(future_div.values))
 
         # 截取 3 个季度的财务数据 (j-2, j-1, j)
         data = group.loc[j - LOOKBACK_QUARTERS + 1:j, FEATURE_COLUMNS].copy().reset_index(drop=True)
         if len(data) != LOOKBACK_QUARTERS:
             continue
-        data = data.assign(roe100=label)
+        data = data.assign(divEquity100=label)
         data = data.fillna(0)
         data.replace([np.inf, -np.inf], 0, inplace=True)
         data[(data > CLIP_VALUE)] = CLIP_VALUE
@@ -103,7 +104,7 @@ def gen_exchange_zero_train_data(exchange):
     upper_exchange = exchange[0].upper() + exchange[1:]
     current_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # 1. 加载数据（标签改为 roe100，不再需要 daily）
+    # 1. 加载数据（标签改为 divEquity100，不再需要 daily）
     indicator_path = os.path.join(current_dir, f'../data/{upper_exchange}/indicator_{exchange}.csv')
 
     print(f"Loading {exchange} data...")

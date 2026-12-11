@@ -4,8 +4,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# 三个输出分支（顺序即输出 tensor 的第 1 维：0=fcf, 1=dividend, 2=netasset）
-BRANCHES = ['fcf', 'dividend', 'netasset']
+# 三个输出分支（顺序即输出 tensor 的第 1 维：0=fcf, 1=grossProfit, 2=netasset）
+BRANCHES = ['fcf', 'grossProfit', 'netasset']
 # 三个预测期限（未来季度数），顺序即输出 tensor 的第 2 维：0=3Q, 1=7Q, 2=31Q
 HORIZONS = [3, 7, 31]
 HORIZON_NAMES = ['three', 'seven', 'thirty_one']
@@ -150,7 +150,7 @@ class SEVEN(nn.Module):
         self.encoder = Encoder(d_model, num_heads, num_layers, ffn_mult=4, dropout=dropout)
         # 三个分支各一个回归头，每个头输出 num_horizons 个期限
         self.fcf_head = RegressionHead(d_model, num_horizons, dropout)
-        self.dividend_head = RegressionHead(d_model, num_horizons, dropout)
+        self.grossprofit_head = RegressionHead(d_model, num_horizons, dropout)
         self.netasset_head = RegressionHead(d_model, num_horizons, dropout)
 
     def forward(self, x):
@@ -158,12 +158,12 @@ class SEVEN(nn.Module):
         x = x + self.pos_embedding[:, : x.size(1), :]
         encoder = self.encoder(x)
         fcf = self.fcf_head(encoder)           # [batch, num_horizons]
-        dividend = self.dividend_head(encoder) # [batch, num_horizons]
+        grossprofit = self.grossprofit_head(encoder) # [batch, num_horizons]
         netasset = self.netasset_head(encoder) # [batch, num_horizons]
         # 输出 [batch, num_branches, num_horizons]
-        #   第 1 维 = branch（0=fcf, 1=dividend, 2=netasset）
+        #   第 1 维 = branch（0=fcf, 1=grossProfit, 2=netasset）
         #   第 2 维 = horizon（0=3Q, 1=7Q, 2=31Q）
-        return torch.stack([fcf, dividend, netasset], dim=1)
+        return torch.stack([fcf, grossprofit, netasset], dim=1)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import os
+import argparse
 import sys
 import pandas as pd
 import random
@@ -12,6 +13,7 @@ from multiprocessing import cpu_count
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from normalize import normalize_by_mean_std
+from seven_inputs import per_share_to_asinh, assets_gate_ok
 
 # Windows 控制台默认 GBK，强制 UTF-8 输出，避免 emoji 乱码/报错
 try:
@@ -74,7 +76,11 @@ def process_group(group_tuple):
         if len(data_fore) != 31:
             continue
         totalStockholdersEquity = data['totalStockholdersEquity'].iloc[-1]
-        # 检查是不是有点净资产（524287.0 为缺失哨兵值；NaN 来自三表 outer merge 没对齐）
+        totalAssets = data['totalAssets'].iloc[-1]
+        # 总资产闸门（2026-12-10）：分母从净资产换成总资产（对齐 two），总资产恒正、不会趋零爆炸，
+        # 只需挡缺失/非正。净资产缺失哨兵（524287.0）仍要挡：净资产头分子 = 未来净资产和，不能用哨兵值。
+        if not assets_gate_ok(totalAssets):
+            continue
         if not np.isfinite(totalStockholdersEquity) or totalStockholdersEquity < 524287.0:
             continue
 
@@ -82,22 +88,22 @@ def process_group(group_tuple):
         HORIZONS = [3, 7, 31]
         HORIZON_NAMES = ['three', 'seven', 'thirty_one']
 
-        # 分支一：自由现金流和 / 当前净资产（原有逻辑）
-        # 分支二：股息和 / 当前净资产（现金流表中 commonDividendsPaid 为负的现金流出，取反使“派息越多越大”）
-        # 分支三：净资产和 / 当前净资产
-        # 标签按 branch-major 顺序写入（fcf 三期限 -> dividend 三期限 -> netasset 三期限），
+        # 分支一：自由现金流和 / 当前总资产
+        # 分支二：毛利和 / 当前总资产
+        # 分支三：净资产和 / 当前总资产
+        # 标签按 branch-major 顺序写入（fcf 三期限 -> grossProfit 三期限 -> netasset 三期限），
         # 之后 train.py 按 (3, 3) reshape 即得 [branch, horizon]，与 seven_model.label_columns() 一致。
         fcf_fore = data_fore['freeCashFlow']
-        dividend_fore = -data_fore['commonDividendsPaid']
+        grossprofit_fore = data_fore['grossProfit']
         netasset_fore = data_fore['totalStockholdersEquity']
 
         labels = {}
         for h, name in zip(HORIZONS, HORIZON_NAMES):
-            labels[f'fcf_{name}'] = fcf_fore.iloc[:h].sum() / totalStockholdersEquity
+            labels[f'fcf_{name}'] = fcf_fore.iloc[:h].sum() / totalAssets
         for h, name in zip(HORIZONS, HORIZON_NAMES):
-            labels[f'dividend_{name}'] = dividend_fore.iloc[:h].sum() / totalStockholdersEquity
+            labels[f'grossProfit_{name}'] = grossprofit_fore.iloc[:h].sum() / totalAssets
         for h, name in zip(HORIZONS, HORIZON_NAMES):
-            labels[f'netasset_{name}'] = netasset_fore.iloc[:h].sum() / totalStockholdersEquity
+            labels[f'netasset_{name}'] = netasset_fore.iloc[:h].sum() / totalAssets
 
         # 异常值过滤（9 个标签任一超界则丢弃该样本）
         if any(abs(v) > 127 for v in labels.values()):
@@ -109,6 +115,8 @@ def process_group(group_tuple):
         if normalize_by_mean_std(data, endDate, mean_data, std_data) is None:
             n_skip_norm += 1
             continue
+        # 每股值先过 asinh 再进 ±8191 截断（2026-12-01，见 seven_inputs.py）
+        per_share_to_asinh(data)
         data = data.assign(**labels)
         data = data.fillna(0)
         data.replace([np.inf, -np.inf], 0, inplace=True)
@@ -153,6 +161,8 @@ def gen_exchange_seven_train_data(exchange):
         mean_data = pd.read_csv(mean_path, encoding="utf-8")
         std_data = pd.read_csv(std_path, encoding="utf-8")
         indicator_data = pd.read_csv(indicator_path, encoding="utf-8")
+        # roe100/divEquity100 是 zero 专用标签，seven 的输入不能带它（否则特征数 +1、跟已训练的 seven.pt 对不上）
+        indicator_data = indicator_data.drop(columns=['roe100', 'divEquity100'], errors='ignore')
         features = pd.read_csv(features_path, encoding="utf-8")
         # 合并财务相关数据
         financial_data = pd.merge(income_data, balance_data, on=['symbol', 'endDate'], how='outer')
@@ -189,8 +199,10 @@ def gen_exchange_seven_train_data(exchange):
 
     # 3. 设置多进程参数
     train_folder = os.path.join(current_dir, 'train')
-    # 使用所有可用 CPU 核心，或根据需要设置一个固定值
-    num_processes = cpu_count() 
+    # 不再用全部 CPU 核心：cpu_count()=32 个 worker 同时 spawn + 各自导入 numpy/pandas，会把
+    # 系统资源/页文件打爆（2026-12-08 实测 JPX/KSC/LSE/NASDAQ 等 9 个大交易所 MemoryError、
+    # 页面文件太小）。上限 12，与 two 的 gen 一致。
+    num_processes = max(1, min(12, cpu_count() or 4))
     print(f"Starting {num_processes} processes for {len(groups)} groups.")
     
     # 任务参数只传 group_tuple —— mean/std 交给 _init_worker，每个 worker 读一份
@@ -223,19 +235,22 @@ def gen_exchange_seven_train_data(exchange):
     return total_files_created
 
 
-def gen_seven_train_data():
+def gen_seven_train_data(exchanges=None, no_clean=False):
     current_dir = os.path.dirname(os.path.abspath(__file__))
     train_folder = os.path.join(current_dir, 'train')
-    
-    # 清理和创建训练目录
-    print("Clearing and creating 'train' folder...")
-    shutil.rmtree(train_folder, ignore_errors=True)
+
+    # 清理和创建训练目录（--no-clean 时只增不删，用于补跑断掉的交易所）
+    if not no_clean:
+        print("Clearing and creating 'train' folder...")
+        shutil.rmtree(train_folder, ignore_errors=True)
     os.makedirs(train_folder, exist_ok=True)
-    
+
     # 获取交易所列表：data/ 下全部交易所（已在上游过滤，不再套 num_symbols 阈值）
     data_dir = os.path.join(current_dir, '..', 'data')
     exchange_list = sorted(d for d in os.listdir(data_dir)
                            if os.path.isdir(os.path.join(data_dir, d)))
+    if exchanges:
+        exchange_list = [e for e in exchange_list if e in exchanges]
 
     failed_list = []
     total_files = 0
@@ -260,5 +275,10 @@ def gen_seven_train_data():
 
 
 if __name__ == '__main__':
-    gen_seven_train_data()
-    # gen_exchange_three_train_data_pre('KOE')
+    ap = argparse.ArgumentParser(description='seven 训练数据（h5：特征 + fcf/grossProfit/netasset 标签）')
+    ap.add_argument('--exchanges', nargs='+', default=None,
+                    help='只生成这些交易所（默认 data/ 下的全部）')
+    ap.add_argument('--no-clean', action='store_true',
+                    help='不清空 train/（补跑断掉的交易所用，否则 --exchanges 只挑几个所却把已完成的删掉）')
+    a = ap.parse_args()
+    gen_seven_train_data(exchanges=a.exchanges, no_clean=a.no_clean)

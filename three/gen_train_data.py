@@ -393,6 +393,8 @@ def gen_exchange_three_train_data(exchange):
         mean_data = pd.read_csv(mean_path, encoding="utf-8")
         std_data = pd.read_csv(std_path, encoding="utf-8")
         indicator_data = pd.read_csv(indicator_path, encoding="utf-8")
+        # roe100/divEquity100 是 zero 专用标签，three 的输入不能带它（否则特征数 +1、跟已训练的 three.pt 对不上）
+        indicator_data = indicator_data.drop(columns=['roe100', 'divEquity100'], errors='ignore')
         features = pd.read_csv(features_path, encoding="utf-8")
         # 合并财务相关数据
         financial_data = pd.merge(income_data, balance_data, on=['symbol', 'endDate'], how='outer')

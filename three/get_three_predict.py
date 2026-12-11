@@ -151,13 +151,17 @@ from three_model import THREE  # noqa: F401  确保 torch.load 整模型时类�
 from normalize import normalize_by_mean_std
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 仓库根（本脚本在 <root>/<model>/）
+sys.path.insert(0, ROOT)
+from stock_selection import latest_financial_scores
 VERBOSE = '--verbose' in sys.argv    # 默认只打摘要行；加 --verbose 才打整张表（旧行为）
 
 pd.set_option('future.no_silent_downcasting', True)
 
-# 市场 -> 交易所列表 / 产物文件后缀：美股 + A 股两套独立管线，不混横截面
-MARKET_EXCHANGES = {'CN': ['SHZ', 'SHH'], 'US': ['AMEX', 'NASDAQ', 'NYSE']}
-MARKET_SUFFIX = {'CN': '', 'US': '_us'}
+from market_config import MARKET_EXCHANGES, MARKET_SUFFIX
+
+# dcf 筛选阈值：只保留「未来自由现金流(3+7+31季加权和) / 净资产 > 1/φ」的股票（φ=黄金分割数，1/φ≈0.618）。
+# fcf_roe = dcf × 总资产/净资产（把 ROA 口径还原回 ROE 口径）；阈值 1/φ（2026-12-11 用户改）。
+DCF_SCREEN_THRESHOLD = (np.sqrt(5) - 1) / 2
 
 
 def select_device():
@@ -175,11 +179,11 @@ def select_device():
     return torch.device('cpu')
 
 
-def get_exchange_growth_death(exchange, market='CN'):
+def get_exchange_growth_death(exchange, market='CN', model_path=None, *, seven_data=None, screen=True, write=True):
     t0 = time.time()
     # 检查GPU是否可用
     device = select_device()
-    model_name = os.path.join(os.path.dirname(__file__), 'three.pt')
+    model_name = model_path or os.path.join(os.path.dirname(__file__), 'three.pt')
     model = torch.load(model_name, map_location=device, weights_only=False).to(device)
     model.eval()
 
@@ -193,8 +197,12 @@ def get_exchange_growth_death(exchange, market='CN'):
     mean_data = pd.read_csv(data_name + '/mean_' + exchange + '.csv')
     std_data = pd.read_csv(data_name + '/std_' + exchange + '.csv')
     indicator_data = pd.read_csv(data_name + '/indicator_' + exchange + '.csv')
+    # roe100/divEquity100 是 zero 专用标签，three 的输入不能带它（否则特征数 +1、跟已训练的 three.pt 对不上）
+    indicator_data = indicator_data.drop(columns=['roe100', 'divEquity100'], errors='ignore')
     features_data = pd.read_csv(data_name + '/../../three/features_importance.csv')
-    seven_data = pd.read_csv(data_name + f'/../../seven/seven_predict{MARKET_SUFFIX[market]}.csv')
+    if seven_data is None:
+        seven_data = pd.read_csv(data_name + f'/../../seven/seven_predict{MARKET_SUFFIX[market]}.csv')
+    seven_data = latest_financial_scores(seven_data, 'fcf_roe')
 
     # 合并财务相关数据
     financial_data = pd.merge(income_data, balance_data, on=['symbol', 'endDate'], how='outer')
@@ -220,9 +228,9 @@ def get_exchange_growth_death(exchange, market='CN'):
     features_data.drop_duplicates(subset=['symbol', 'endDate'], keep='first', inplace=True)
     features_data = features_data.reset_index(drop=True)
     
-    # 截取seven股票里大于median值的股票列表（本文件已按市场拆分，直接取本市场中位数）
-    seven_data = seven_data[seven_data['dcf'] > seven_data['dcf'].median()].reset_index(drop=True)
-    seven_list = seven_data['symbol'].to_list()
+    if screen:
+        seven_data = seven_data.loc[seven_data['fcf_roe'] > DCF_SCREEN_THRESHOLD]
+    seven_periods = seven_data.set_index('symbol')['endDate'].to_dict()
     
     # predict结果
     predict_list = []
@@ -236,18 +244,19 @@ def get_exchange_growth_death(exchange, market='CN'):
         if len(group) < 31:
             continue
         symbol = groups[i][0]
-        if symbol not in seven_list:
+        if symbol not in seven_periods:
+            continue
+        group = group.loc[group['endDate'].le(seven_periods[symbol])]
+        if len(group) < 31:
             continue
         # A 股代码首位限定 0/3/6（剔 B 股等）；美股是字母代码，不做此过滤
         if exchange in ('shz', 'shh') and int(str(symbol)[0]) not in [0, 3, 6]:
             continue
 
-        group = group[-31:].reset_index(drop=True)
+        group = group.sort_values('endDate').iloc[-31:].reset_index(drop=True)
         group.drop(columns='symbol', inplace=True)
         endDate = group['endDate'].iloc[-1]
         group.drop(columns='endDate', inplace=True)
-        if len(group) != 31:
-            continue
             
         for col in group.select_dtypes(include=['object']).columns:
             group[col] = group[col].astype('float32')
@@ -289,21 +298,13 @@ def get_exchange_growth_death(exchange, market='CN'):
                           'growth_death': gd}
         predict_list.append(predict_result)
         
-    predict_data = pd.DataFrame(predict_list)
+    predict_data = pd.DataFrame(predict_list, columns=['symbol', 'endDate', 'growth', 'death', 'growth_death'])
 
     # growth_death 已在上面的循环里按 Π_h growth_h/death_h 算好（与 evaluate.py 的 gd/combined 同口径），
     # 这里不再用 mean(growth)/mean(death) 重算。
 
-    # 【逻辑对齐】之前代码里直接 drop(columns=['endDate']) 会导致最后合并丢失预测截止日期
-    # 在此保留，合并完 seven_data 之后再行选择处理，确保新旧日期在最终的合并中对齐
-    predict_data = pd.merge(predict_data, seven_data, on=['symbol'], how='inner')
-    # 两个表都带 endDate，merge 后成了 endDate_x / endDate_y（值相同，都是各自最新财报期）。
-    # 统一成单个 endDate，去掉重复列。
-    predict_data = predict_data.drop(columns=['endDate_y'])
-    predict_data = predict_data.rename(columns={'endDate_x': 'endDate'})
-    
-    # 针对合并完特征后的空行采用更稳健的丢弃，仅限缺失重要因子的行
-    predict_data = predict_data.dropna(subset=['growth_death', 'dcf']).reset_index(drop=True)
+    predict_data = predict_data.merge(seven_data, on=['symbol', 'endDate'], validate='one_to_one')
+    predict_data = predict_data.loc[np.isfinite(predict_data['growth_death'].to_numpy(dtype=float))]
     predict_data = predict_data.sort_values('growth_death', ascending=False)
     predict_data = predict_data.reset_index(drop=True)
     
@@ -312,24 +313,26 @@ def get_exchange_growth_death(exchange, market='CN'):
         print(f"[three] {exchange} 跳过 {n_skip_norm} 只（mean/std 未覆盖最新季度，无法归一化）", flush=True)
     print(f"[three] {exchange} 完成：{len(predict_data)} 行 × {predict_data.shape[1]} 列 -> {os.path.relpath(_out, ROOT)}（{time.time()-t0:.1f}s）", flush=True)
     if VERBOSE: print(predict_data)
-    predict_data.to_csv(data_name + '/grow_death_predict.csv', index=False)
+    if write:
+        predict_data.to_csv(data_name + '/grow_death_predict.csv', index=False)
+    return predict_data
 
 
-def refresh_growth_death(market='CN'):
+def refresh_growth_death(market='CN', model_path=None, *, seven_data=None, screen=True, write=True):
     t0 = time.time()          # 总计时（下面的 per-exchange t0 是局部变量，互不影响）
     exchanges = MARKET_EXCHANGES[market]
-    for ex in exchanges:
-        get_exchange_growth_death(ex, market)
-    data_name = os.path.join(os.path.dirname(__file__), '../data/')
-    frames = [pd.read_csv(data_name + f'{ex}/grow_death_predict.csv', engine='pyarrow') for ex in exchanges]
+    frames = [get_exchange_growth_death(ex, market, model_path=model_path, seven_data=seven_data,
+                                       screen=screen, write=write) for ex in exchanges]
 
     predict_data = pd.concat(frames, axis=0)
-    predict_values = predict_data.sort_values(by='growth_death', ascending=False).reset_index(drop=True)
+    predict_values = latest_financial_scores(predict_data, 'growth_death').sort_values('growth_death', ascending=False)
     three_predict_name = os.path.join(os.path.dirname(__file__), f'three_predict{MARKET_SUFFIX[market]}.csv')
     print(f"[three] 汇总：{len(predict_values)} 行 -> {os.path.relpath(three_predict_name, ROOT)}"
           f"（{time.time()-t0:.1f}s）", flush=True)
     if VERBOSE: print(predict_values)
-    predict_values.to_csv(three_predict_name, index=False)
+    if write:
+        predict_values.to_csv(three_predict_name, index=False)
+    return predict_values
 
 
 if __name__ == '__main__':

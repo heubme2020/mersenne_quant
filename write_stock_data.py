@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import ssl
@@ -8,6 +9,7 @@ import random
 import time
 import datetime
 import urllib.error
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -29,6 +31,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 
 from get_stock_data import get_exchange_data, get_exchange_daily_data, get_indicator_data
+from quant_runtime import ROOT, job_lock
 
 pd.set_option('future.no_silent_downcasting', True)
 
@@ -207,14 +210,25 @@ def run_multiprocess(func, task_args: list):
 
 
 def get_quarter_end_date(date_str: str) -> str:
+    """把 FMP 的期间日期归一到该季度的季末日。
+
+    FMP 偶有差一天的期间日（如 2025-03-30 表 Q1、2024-12-30 表 Q4），
+    原实现「向下取上一季末」会把它们错归到上一季（03-30 -> 1231）。
+    这里改成按「所在日历季向上取季末」（03-30 -> 0331）。
+    """
     date_str = str(date_str)
     tail = date_str[-4:]
     if tail in ('1231', '0331', '0630', '0930'):
         return date_str
     date = datetime.datetime.strptime(date_str, '%Y%m%d').date()
-    q_month = ((date.month - 1) // 3) * 3 + 1
-    q_end = datetime.date(date.year, q_month, 1) - datetime.timedelta(days=1)
-    return q_end.strftime('%Y%m%d')
+    month = date.month
+    if month <= 3:
+        return f'{date.year}0331'
+    if month <= 6:
+        return f'{date.year}0630'
+    if month <= 9:
+        return f'{date.year}0930'
+    return f'{date.year}1231'
 
 
 # =========================
@@ -454,7 +468,8 @@ def _write_financial_chunk(kind: str, table_name: str, symbol_list: list, quarte
             continue
         try:
             df = build_fn(pd.DataFrame(raw))
-            df = df.dropna(subset=['symbol', 'endDate']).fillna(0)
+            df = df.dropna(subset=['symbol', 'endDate']).astype(object)
+            df = df.where(df.notna(), None)
             df = df.drop_duplicates(['symbol', 'endDate'])
             if df.empty:
                 continue
@@ -677,18 +692,25 @@ def write_exchange_daily_data(exchange: str, days: int = 127):
 # Indicator 数据
 # =========================
 _FFILL_COLS = [
-    'weightedAverageShsOut','totalCurrentAssets','totalCurrentLiabilities',
-    'longTermDebt','totalStockholdersEquity','freeCashFlow','commonDividendsPaid',
-    'totalAssets','operatingIncome','totalLiabilities','interestExpense',
-    'cashAndCashEquivalents','shortTermInvestments','netReceivables','costOfRevenue',
-    'inventory','revenue','grossProfit','operatingExpenses','costAndExpenses',
-    'ebitda','incomeBeforeTax','accountsReceivables','propertyPlantEquipmentNet',
-    'longTermInvestments','totalPayables','accountPayables','shortTermDebt',
-    'retainedEarnings','totalEquity','totalLiabilitiesAndTotalEquity',
-    'totalInvestments','totalDebt','netDebt',
-    'netCashProvidedByOperatingActivities','netCashProvidedByFinancingActivities',
-    'cashAtEndOfPeriod','cashAtBeginningOfPeriod',
+    'weightedAverageShsOut', 'totalCurrentAssets', 'totalCurrentLiabilities',
+    'longTermDebt', 'totalStockholdersEquity', 'totalAssets', 'totalLiabilities',
+    'cashAndCashEquivalents', 'shortTermInvestments', 'netReceivables',
+    'inventory', 'accountsReceivables', 'propertyPlantEquipmentNet',
+    'longTermInvestments', 'totalPayables', 'accountPayables', 'shortTermDebt',
+    'retainedEarnings', 'totalEquity', 'totalLiabilitiesAndTotalEquity',
+    'totalInvestments', 'totalDebt', 'netDebt',
 ]
+
+
+def _merge_indicator_financials(income, balance, cashflow):
+    keys = ['symbol', 'endDate']
+    merged = (income.merge(balance, on=keys, how='outer', validate='one_to_one')
+              .merge(cashflow, on=keys, how='outer', validate='one_to_one')
+              .dropna(subset=keys)
+              .sort_values(keys)
+              .reset_index(drop=True))
+    merged[_FFILL_COLS] = merged.groupby('symbol', sort=False)[_FFILL_COLS].ffill()
+    return merged
 
 _INDICATOR_COLS = lambda name: [
     Column('symbol',  String(50), primary_key=True),
@@ -710,7 +732,7 @@ _INDICATOR_COLS = lambda name: [
         'netCashProvidedByOperatingActivitiesUnit',
         'netCashProvidedByFinancingActivitiesUnit',
         'cashAtEndOfPeriodUnit','cashAtBeginningOfPeriodUnit',
-        'roe100',
+        'divEquity100',
     ]]
 ]
 
@@ -719,14 +741,6 @@ def write_exchange_indicator_data(exchange: str):
     exchange   = exchange.lower()
     table_name = f'indicator_{exchange}'
 
-    # indicator 是全量重算，先删除旧表。
-    if table_name in get_table_names():
-        meta = MetaData()
-        Table(table_name, meta, autoload_with=engine).drop(engine)
-        print(f'[drop table] {table_name}')
-
-    ensure_table(table_name, _INDICATOR_COLS(table_name))
-
     # 读取三张财务表并合并。
     with sessionmaker(bind=engine)() as session:
         conn = session.connection()
@@ -734,18 +748,9 @@ def write_exchange_indicator_data(exchange: str):
         balance  = pd.read_sql(f'SELECT * FROM balance_{exchange}',  conn)
         cashflow = pd.read_sql(f'SELECT * FROM cashflow_{exchange}', conn)
 
-    m = (income
-         .merge(balance,  on=['symbol', 'endDate'], how='outer')
-         .merge(cashflow, on=['symbol', 'endDate'], how='outer')
-         .dropna(subset=['symbol', 'endDate'])
-         .fillna(0)
-         .reset_index(drop=True))
+    m = _merge_indicator_financials(income, balance, cashflow)
 
-    for col in _FFILL_COLS:
-        # 只向前填充，去掉 bfill：避免用未来值回填序列开头的空缺（前视）
-        m[col] = m[col].replace(0.0, pd.NA).ffill().fillna(0)
-
-    def f(col): return m[col].astype(float)
+    def f(col): return pd.to_numeric(m[col], errors='coerce')
     eq = f('totalStockholdersEquity')
 
     ind = pd.DataFrame({
@@ -765,7 +770,7 @@ def write_exchange_indicator_data(exchange: str):
         'ocfToLiab':                f('netCashProvidedByOperatingActivities') / f('totalLiabilities'),
         'goodwillToEquity':         f('goodwill') / f('totalStockholdersEquity'),
         'accrual':                  (f('netIncome') - f('netCashProvidedByOperatingActivities')) / f('totalAssets'),
-        'roe100':                   f('netIncome') / eq * 100,   # 季度净利 / 期末净资产 × 100（ROE%，zero 新标签）
+        'divEquity100':             f('commonDividendsPaid').abs() / eq * 100,   # 季度派息 / 期末净资产 × 100（zero 新标签，股息率分子）
         **{
             f'{raw_col}Unit': f(raw_col) / eq
             for raw_col in [
@@ -791,8 +796,34 @@ def write_exchange_indicator_data(exchange: str):
            .drop_duplicates(['symbol', 'endDate'])
            .reset_index(drop=True))
 
-    n = bulk_upsert(ind, table_name)
+    n = _publish_indicator_table(ind, table_name)
     print(f'[{table_name}] upsert {n} rows, done')
+
+
+def _publish_indicator_table(indicator, table_name):
+    if indicator.empty:
+        raise ValueError(f'{table_name} 重算结果为空')
+    suffix = uuid4().hex[:12]
+    staging = f'{table_name}_new_{suffix}'
+    previous = f'{table_name}_old_{suffix}'
+    quote = engine.dialect.identifier_preparer.quote_identifier
+    staging_table = ensure_table(staging, _INDICATOR_COLS(staging))
+    had_previous = table_name in get_table_names()
+    try:
+        with engine.begin() as conn:
+            for start in range(0, len(indicator), 1000):
+                rows = indicator.iloc[start:start + 1000].to_dict(orient='records')
+                conn.execute(staging_table.insert(), rows)
+        rename = f'{quote(staging)} TO {quote(table_name)}'
+        if had_previous:
+            rename = f'{quote(table_name)} TO {quote(previous)}, {rename}'
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'RENAME TABLE {rename}')
+    finally:
+        staging_table.drop(engine, checkfirst=True)
+    if had_previous:
+        Table(previous, MetaData()).drop(engine, checkfirst=True)
+    return len(indicator)
 
 
 # =========================
@@ -865,8 +896,9 @@ def refresh_indicator():
         except Exception as e:
             print(f'  {exchange} failed: {e}')
             failed.append(exchange)
-    get_indicator_data()
+    failed_exports = get_indicator_data(exchange for exchange in exchanges if exchange not in failed)
     print('failed list:', failed)
+    return failed + failed_exports
 
 
 def get_train_exchanges():
@@ -920,11 +952,13 @@ def delete_latest_daily(exchange: str):
 
 
 if __name__ == '__main__':
-    # repair_news_data()
-    repair_data()
-    # repair_exchange_data('SAU')
-    # delete_latest_daily('SHZ')
-    # delete_latest_daily('SHH')
+    parser = argparse.ArgumentParser(description='维护行情和财报数据')
+    parser.add_argument('--refresh-indicators', action='store_true', help='通过本地财报重算并导出指标')
+    args = parser.parse_args()
+    with job_lock(ROOT / '.quant_locks' / 'market_data.lock'):
+        if args.refresh_indicators:
+            raise SystemExit(1 if refresh_indicator() else 0)
+        repair_data()
 
 
 
